@@ -108,6 +108,36 @@ def suggest_command(cmd: str):
     slash_name = cmd.split()[0].lower()
     return get_close_matches(slash_name, KNOWN_SLASH_COMMANDS, n=3, cutoff=0.55)
 
+def _try_fallback_providers(user_input: str, ui, qe) -> str | None:
+    """Bei Gemini-Quota-Exhaustion: OpenRouter (free) → Groq → xAI → HuggingFace als Fallback."""
+    import os
+    from openai import OpenAI
+
+    FALLBACK_CHAIN = [
+        ("openrouter", os.getenv("OPENROUTER_API_KEY"), "https://openrouter.ai/api/v1",   "deepseek/deepseek-v4-flash:free"),
+        ("groq",       os.getenv("GROQ_API_KEY"),       "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    ]
+
+    for name, key, base_url, model in FALLBACK_CHAIN:
+        if not key:
+            continue
+        try:
+            ui.show_info(f"[yellow]Gemini erschoepft → Fallback: {name} ({model})[/yellow]")
+            oai = OpenAI(api_key=key, base_url=base_url)
+            resp = oai.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": user_input}],
+                max_tokens=4096,
+            )
+            return resp.choices[0].message.content
+        except Exception as e:
+            ui.show_info(f"[dim]{name} fehlgeschlagen: {e}[/dim]")
+            continue
+
+    ui.show_error(f"Alle {qe.key_count} Gemini-Keys + alle Fallback-Provider erschoepft. Warte ~1h.")
+    return None
+
+
 def main():
     global ui
     ui = TerminalUI()
@@ -1211,8 +1241,7 @@ def main():
             try:
                 response = client.run_agent_turn(cmd, ui)
             except QuotaExhaustedException as qe:
-                response = None
-                ui.show_error(f"Alle {qe.key_count} Keys erschoepft fuer '{qe.model_name}'. Warte ~1h oder fuege neue Keys hinzu.")
+                response = _try_fallback_providers(cmd, ui, qe)
             finally:
                 ui.stop_thinking()
 

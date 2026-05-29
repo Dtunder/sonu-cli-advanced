@@ -11,7 +11,7 @@ class GroupDebateEngine:
         self.ui = ui
         self.logger = logging.getLogger("GroupDebateEngine")
         # Ensure we have a way to invoke providers
-        self.providers = ["gemini", "groq", "openrouter"]
+        self.providers = ["gemini", "openrouter", "groq"]
 
     def _get_provider_response(self, provider, prompt, role_instruction):
         """Helper to get a response from a specific provider."""

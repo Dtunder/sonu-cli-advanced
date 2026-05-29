@@ -73,7 +73,13 @@ class SmartRouter:
         return False
 
     def preferred_provider(self, text: str, providers: list) -> str:
-        """Gibt den bevorzugten ersten Provider zurück."""
-        if self.classify(text) == "knowledge" and "groq" in providers:
-            return "groq"
+        """Gibt den bevorzugten ersten Provider zurück.
+
+        Bei Knowledge-Queries: OpenRouter bevorzugt (free models), dann Groq.
+        """
+        if self.classify(text) == "knowledge":
+            if "openrouter" in providers:
+                return "openrouter"
+            if "groq" in providers:
+                return "groq"
         return providers[0] if providers else "gemini"
