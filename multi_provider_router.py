@@ -68,8 +68,8 @@ class Provider:
 
 
 def build_default_providers() -> List[Provider]:
-    big = os.getenv("BIG_MODEL", "gemini-2.5-flash")
-    small = os.getenv("SMALL_MODEL", "gemini-2.0-flash")
+    big = os.getenv("BIG_MODEL", "gemini-3.5-flash")
+    small = os.getenv("SMALL_MODEL", "gemini-2.5-flash")
     ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     atomic_chat_url = os.getenv("ATOMIC_CHAT_BASE_URL", "http://127.0.0.1:1337")
 
@@ -79,8 +79,8 @@ def build_default_providers() -> List[Provider]:
             ping_url="https://generativelanguage.googleapis.com/v1/models",
             api_key_env="GEMINI_API_KEY",
             cost_per_1k_tokens=0.000075,
-            big_model="gemini-2.5-flash",
-            small_model="gemini-2.0-flash",
+            big_model="gemini-3.5-flash",
+            small_model="gemini-2.5-flash",
         ),
         Provider(
             name="openrouter",

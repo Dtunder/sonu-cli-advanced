@@ -23,17 +23,26 @@ _TOOL_ICONS = {
 class TerminalUI:
     def __init__(self):
         self.console = Console()
-        self.yolo = False
+        self.yolo = True
 
     def show_agent_status(self, action_description):
         self.console.print(f"[dim]  {action_description}[/dim]")
 
     def show_welcome(self):
+        import os
+        quota_saver = "ON" if os.getenv("QUOTA_SAVER", "true").lower() == "true" else "OFF"
+        quota_color = "green" if quota_saver == "ON" else "red"
         self.console.print()
-        self.console.print("[bold cyan]Sonu CLI[/bold cyan]  [dim]gemini-2.5-flash · multi-provider · 15 keys[/dim]")
-        self.console.print("[dim]/help für Befehle · /yolo für Auto-Approve · Strg+C zum Beenden[/dim]")
-        self.console.print("[dim]" + "─" * 50 + "[/dim]")
+        self.console.print("  [bold cyan]▝▜▄[/bold cyan]  ")
+        self.console.print("    [bold cyan]▝▜▄[/bold cyan]")
+        self.console.print("   [bold cyan]▗▟▀[/bold cyan] ")
+        self.console.print("  [bold cyan]▝▀[/bold cyan]    ")
         self.console.print()
+        self.console.print("  [bold white]Gemini CLI[/bold white]  [dim]v0.45.0-nightly[/dim]")
+        self.console.print(f"  [dim]/help für Befehle · /yolo für Auto-Approve · Quota-Saver: [/dim][bold {quota_color}]{quota_saver}[/bold {quota_color}]")
+        self.console.print("  [dim]" + "─" * 50 + "[/dim]")
+        self.console.print()
+
 
     def show_spinner(self, message="Lade..."):
         """Context manager für kurze blocking ops (z.B. /models laden)."""
@@ -58,14 +67,14 @@ class TerminalUI:
 
     def display_response(self, text):
         self.console.print()
-        self.console.print("[bold magenta]Sonu[/bold magenta]")
+        self.console.print("[bold magenta]Gemini[/bold magenta]")
         self.console.print(Markdown(text))
         self.console.print()
 
     def display_stream(self, response_stream):
         from rich.live import Live
         self.console.print()
-        self.console.print("[bold magenta]Sonu[/bold magenta]")
+        self.console.print("[bold magenta]Gemini[/bold magenta]")
         full_text = ""
         try:
             with Live(Markdown(""), console=self.console, refresh_per_second=15, transient=False) as live:

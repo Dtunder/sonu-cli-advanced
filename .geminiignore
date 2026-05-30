@@ -1,0 +1,143 @@
+﻿# =============================================================
+# .aiignore / .geminiignore â€” Token Diet Template
+# Source: quota_reduction_master_plan.md (rules #1, #29)
+# Drop into project root, rename to .aiignore AND .geminiignore
+# =============================================================
+
+# --- Dependencies & build artifacts ---
+node_modules/
+venv/
+.venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+dist/
+build/
+out/
+target/
+*.egg-info/
+.eggs/
+
+# --- Version control & IDE ---
+.git/
+.svn/
+.hg/
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# --- Logs & ephemeral data ---
+logs/
+*.log
+tmp/
+temp/
+.cache/
+*.pid
+*.seed
+
+# --- Compiled & minified ---
+*.min.js
+*.min.css
+*.map
+*.bundle.js
+*.chunk.js
+*.so
+*.dll
+*.exe
+*.bin
+*.o
+*.a
+*.class
+*.jar
+*.war
+*.wasm
+
+# --- Binary / media (burn tokens, no signal) ---
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.ico
+*.webp
+*.svg
+*.pdf
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.rar
+*.7z
+*.mp3
+*.mp4
+*.mov
+*.avi
+*.wav
+*.ogg
+*.ttf
+*.otf
+*.woff
+*.woff2
+*.eot
+
+# --- Databases & large datasets ---
+*.db
+*.sqlite
+*.sqlite3
+*.parquet
+*.feather
+*.h5
+*.hdf5
+*.npz
+*.pkl
+*.pickle
+data/raw/
+data/processed/
+datasets/
+
+# --- ML model artifacts ---
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.tflite
+models/checkpoints/
+wandb/
+mlruns/
+
+# --- Secrets (paranoid layer; .gitignore should also catch) ---
+.env
+.env.*
+*.pem
+*.key
+secrets/
+credentials.json
+
+# --- Lockfiles (large, low-signal) ---
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+poetry.lock
+Pipfile.lock
+Cargo.lock
+uv.lock
+
+# --- Coverage & test artifacts ---
+coverage/
+.coverage
+htmlcov/
+.nyc_output/
+junit.xml
+
+# --- Project-specific overrides go below this line ---
+

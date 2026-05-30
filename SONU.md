@@ -1,4 +1,4 @@
-# Sonu CLI — Project-Wide Memory
+﻿# Sonu CLI — Project-Wide Memory
 
 ## 1. Architektur-Regeln
 - Modular, asynchron: alle blockierenden Befehle via `ProcessManager` in den Hintergrund
@@ -7,12 +7,7 @@
 - Dynamisches Skill-System (`/activate <name>`) für on-the-fly Expertenprofile
 
 ## 2. Provider-Hierarchie (Mai 2026)
-- **Primär:** `gemini-3.5-flash` (20 req/day, 5 Keys = ~100/day total via Rotation)
-- **Parallel-Backup:** `groq/llama-3.3-70b-versatile` (startet im Daemon-Thread bei jedem Gemini-Call)
-- **Fallback-Kette:** gemini → groq → openrouter → xai → huggingface → ollama (offline)
-- **Swarm:** alle Provider parallel für reine Wissensfragen (kein Tool-Use)
-- KRITISCH: `gemini-3.5-flash` nie auf `2.5-flash` ändern — andere Quota-Klasse
-
+- **Primär:** `
 ## 3. Verfügbare Commands
 - `/generate-problems [file]` — generiert 100 Mechatronik/HFT-Forschungsprobleme
 - `/batch [file]` — autonomer Batch-Researcher im Hintergrund (Standard: problems.json)
@@ -70,4 +65,17 @@ Diese Datei wird von Windows Temp-Bereinigungen oder von der CLI selbst gelösch
 - Seed 999:  Session ID `18285874929547409623` — IN_PROGRESS
 - Seed 7:    In Warteschlange (wartet auf freien Slot)
 Orchestrierung via: `C:\Users\user\.gemini\antigravity-ide\scratch\run_jules_multiseed.py`
+
+
+
+## 2. Provider-Hierarchie (Mai 2026)
+- **Primär:** `gemini-2.5-flash` (komplex) / `gemini-2.5-flash-lite` (einfach) — auto-routing via route_task()
+- **Parallel-Backup:** `groq/llama-3.3-70b-versatile`
+- **Fallback-Kette:** gemini-2.5-flash → gemini-2.5-flash-lite → gemini-2.0-flash
+- **Quota-Cells:** 20 Keys × 4 Modelle = 80 Budget-Zellen (ModelKeyPool)
+- KRITISCH: `gemini-3.5-flash` existiert NICHT — nie setzen
+
+## 6. Aktive Skills (2026-05-29)
+- architect, brainstorm, code-review, cybernetic-thinking, debug-master, diagnose, explainer, hft-engineer, jules-expert, quant-hft, security-review, system-architect
+- Aktivieren: `/activate <name>` (injiziert Skill-Prompt ins System-Instruction)
 

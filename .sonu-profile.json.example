@@ -1,0 +1,25 @@
+{
+  "project_name": "sonu-cli-advanced",
+  "provider": "gemini",
+  "default_model": "gemini-3.5-flash",
+  "routing": {
+    "hft-research": "gemini-1.5-pro",
+    "mechatronics": "gemini-3.5-flash",
+    "linting": "groq/llama-3.3-70b-versatile",
+    "simple-regex": "groq/llama-3.3-70b-versatile"
+  },
+  "mcp_servers": {
+    "postgres-db": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost/mydb"]
+    },
+    "web-crawler": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-fetch"]
+    }
+  },
+  "safety": {
+    "require_plan_approval": true,
+    "yolo_mode": false
+  }
+}

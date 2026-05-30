@@ -11,6 +11,7 @@ class MemoryManager:
         self.global_path = os.path.expanduser("~/.sonu/global_profile.md")
         self.private_path = os.path.join(self.project_root, ".sonu", "private_machine.md")
         self.project_path = os.path.join(self.project_root, "SONU.md")
+        self.gemini_project_path = os.path.join(self.project_root, "GEMINI.md")
 
         self._ensure_defaults()
 
@@ -48,7 +49,7 @@ class MemoryManager:
                 )
 
     def load_memory(self, current_working_dir=None) -> str:
-        """Lädt alle 4 Ebenen als konsolidierten Kontext-String."""
+        """Lädt alle 4 Ebenen als konsolidierten Kontext-String. Unterstützt SONU.md und GEMINI.md."""
         context = []
 
         for level, label, path in [
@@ -64,17 +65,28 @@ class MemoryManager:
                 except Exception:
                     pass
 
+        # Falls GEMINI.md existiert, ebenfalls laden
+        if os.path.exists(self.gemini_project_path):
+            try:
+                with open(self.gemini_project_path, "r", encoding="utf-8") as f:
+                    content = f.read(4096)
+                context.append(f"=== PROJECT CONTEXT (GEMINI.md) ===\n{content}\n")
+            except Exception:
+                pass
+
         if current_working_dir:
-            module_file = os.path.join(current_working_dir, "SONU.md")
-            if (os.path.exists(module_file)
-                    and os.path.abspath(module_file) != os.path.abspath(self.project_path)):
-                try:
-                    with open(module_file, "r", encoding="utf-8") as f:
-                        content = f.read(2048)
-                    module_name = os.path.basename(current_working_dir)
-                    context.append(f"=== L4: MODULE ({module_name}) ===\n{content}\n")
-                except Exception:
-                    pass
+            for name, lvl_label in [("SONU.md", "MODULE SONU"), ("GEMINI.md", "MODULE GEMINI")]:
+                module_file = os.path.join(current_working_dir, name)
+                if (os.path.exists(module_file)
+                        and os.path.abspath(module_file) != os.path.abspath(self.project_path)
+                        and os.path.abspath(module_file) != os.path.abspath(self.gemini_project_path)):
+                    try:
+                        with open(module_file, "r", encoding="utf-8") as f:
+                            content = f.read(2048)
+                        module_name = os.path.basename(current_working_dir)
+                        context.append(f"=== L4: {lvl_label} ({module_name}) ===\n{content}\n")
+                    except Exception:
+                        pass
 
         return "\n".join(context)
 

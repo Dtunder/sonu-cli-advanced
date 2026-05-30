@@ -28,7 +28,11 @@ _COMPLEX_SIGNALS = [
 _SIMPLE_SIGNALS = [
     r'^(ok|ja|nein|danke|super|gut|alles klar|verstanden|weiter|stop|zeig|list|ls|pwd)',
     r'^(yes|no|ok|thanks|continue|show|list|go|next|done)',
+    r'^(hi|hello|hallo|hey|moin|servus|ciao|tschüss|bye|grüß\s?gott)',
     r'^(was kostet|wie heißt|wann|wo|wer)',
+    r'^(erkl[äa]r mir|was ist der unterschied|was bedeutet|define |synonym)',
+    r'^(wie viel|how much|how many|wieviel)',
+    r'^\d[\d\s\+\-\*\/\.\(\)]+$',  # pure math expression
 ]
 
 
@@ -71,6 +75,24 @@ class SmartRouter:
             return True
 
         return False
+
+    def needs_tools(self, text: str) -> bool:
+        """Returns False for pure knowledge queries — skip tool declarations to save tokens."""
+        t = text.strip()
+        # Simple signals → definitely no tools
+        for pat in _SIMPLE_SIGNALS:
+            if re.search(pat, t, re.IGNORECASE):
+                return False
+        # Agent signals → tools needed
+        for pat in _AGENT_SIGNALS:
+            if re.search(pat, t, re.IGNORECASE):
+                return True
+        # Knowledge signals → no tools
+        for pat in _KNOWLEDGE_SIGNALS:
+            if re.search(pat, t, re.IGNORECASE):
+                return False
+        # Default: tools (safer)
+        return True
 
     def preferred_provider(self, text: str, providers: list) -> str:
         """Gibt den bevorzugten ersten Provider zurück.

@@ -28,6 +28,7 @@ class StorageManager:
         self.filename = filename if filename else os.path.join(base_dir, default_log)
         self.db_filename = db_filename if db_filename else os.path.join(base_dir, default_db)
         self._interaction_count_cached = None
+        self._last_response: str = ""
         self._init_db()
 
     def _init_db(self):
@@ -93,12 +94,16 @@ class StorageManager:
     def get_log_path(self):
         return os.path.abspath(self.filename)
 
+    def get_last_response(self) -> str:
+        return self._last_response
+
+    def set_last_response(self, text: str):
+        self._last_response = text or ""
+
     # Preise in USD per 1M Tokens (Input / Output)
     _PRICES = {
         "gemini-2.5-flash":       (0.075,  0.30),
-        "gemini-2.5-flash-lite":  (0.03,   0.10),
         "gemini-2.0-flash":       (0.10,   0.40),
-        "gemini-2.0-flash-lite":  (0.075,  0.30),
         "llama-3.3-70b-versatile":(0.59,   0.79),
         "grok-2":                 (2.00,   10.0),
         "gpt-4o-mini":            (0.15,   0.60),

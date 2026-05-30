@@ -18,12 +18,27 @@ class LazyTypesProxy:
         return getattr(types, name)
 types = LazyTypesProxy()
 
-_MAX_OUTPUT = 20000
+_MAX_OUTPUT = 6000
+_DEFAULT_TIMEOUT = 120
+
+# run_shell result cache: cmd_hash -> (timestamp, result)
+_shell_cache: dict = {}
+_SHELL_CACHE_TTL = 30  # seconds
 
 def _truncate(text: str) -> str:
     if len(text) > _MAX_OUTPUT:
         return text[:_MAX_OUTPUT] + f"\n\n[... gekuerzt, {len(text) - _MAX_OUTPUT} Zeichen weggelassen ...]"
     return text
+
+import re as _re_ansi
+_ANSI_RE = _re_ansi.compile(r'\x1b\[[0-9;]*[mGKHF]')
+
+def _clean_output(text: str) -> str:
+    """Strip ANSI codes and collapse blank lines — reduces LLM token cost."""
+    text = _ANSI_RE.sub('', text)
+    # Collapse 3+ consecutive blank lines to 1
+    text = _re_ansi.sub(r'\n{3,}', '\n\n', text)
+    return text.strip()
 
 # --- DATEI OPERATIONEN ---
 
@@ -186,8 +201,17 @@ def replace(path: str, old_string: str, new_string: str) -> str:
 
 # --- SYSTEM & TOOLS ---
 
-def run_shell(command: str, stream: bool = False, timeout: int = 600) -> str:
+def run_shell(command: str, stream: bool = False, timeout: int = None) -> str:
     """Fuehrt PowerShell-Befehl aus. stream=True gibt Output live im Terminal aus. timeout in Sekunden (default 600)."""
+    if timeout is None:
+        timeout = _DEFAULT_TIMEOUT
+    _cmd_hash = hash(command)
+    _now = time.time()
+    if _cmd_hash in _shell_cache:
+        _ts, _cached_r = _shell_cache[_cmd_hash]
+        if _now - _ts < _SHELL_CACHE_TTL:
+            return _cached_r
+    _rs_start = time.time()
     try:
         proc = subprocess.Popen(
             ["powershell", "-NoProfile", "-Command", command],
@@ -209,7 +233,11 @@ def run_shell(command: str, stream: bool = False, timeout: int = 600) -> str:
                 proc.kill()
                 return f"FEHLER: Timeout nach {timeout}s"
         full = "".join(lines).strip()
-        return _truncate(f"[exit {proc.returncode}]\n{full or '(kein Output)'}")
+        _rs_elapsed = time.time() - _rs_start
+        result = f"[exit {proc.returncode}]\n{full or '(kein Output)'}\n[Elapsed: {_rs_elapsed:.1f}s]"
+        _cleaned = _truncate(_clean_output(result))
+        _shell_cache[_cmd_hash] = (time.time(), _cleaned)
+        return _cleaned
     except Exception as e:
         return f"FEHLER: {e}"
 
@@ -587,7 +615,7 @@ def read_image(path: str, question: str = "Was ist auf diesem Bild zu sehen?") -
 
         vision_client = _genai.Client(api_key=api_key)
         response = vision_client.models.generate_content(
-            model="gemini-2.0-flash",
+            model="gemini-3.5-flash",
             contents=[question, _types.Part.from_bytes(data=img_bytes, mime_type=mime)]
         )
         return _truncate(response.text or "(Keine Antwort)")
@@ -623,6 +651,420 @@ def notebook_read(path: str) -> str:
         return f"FEHLER beim Lesen des Notebooks: {e}"
 
 
+def calculate(expression: str) -> str:
+    """Wertet einen mathematischen Ausdruck lokal aus (kein API-Call)."""
+    import math as _math
+    _BLOCKED = ("import", "open", "exec", "eval", "os", "sys", "subprocess",
+                "__", "globals", "locals", "getattr", "setattr")
+    for b in _BLOCKED:
+        if b in expression:
+            return f"FEHLER: '{b}' ist nicht erlaubt."
+    try:
+        safe_ns = {k: getattr(_math, k) for k in dir(_math) if not k.startswith("_")}
+        safe_ns["abs"] = abs
+        result = eval(expression, {"__builtins__": {}}, safe_ns)  # noqa: S307
+        return f"{expression} = {result}"
+    except Exception as e:
+        return f"FEHLER: {e}"
+
+
+def search_knowledge_base(query: str, top_k: int = 3) -> str:
+    """Sucht in der lokalen Wissensbasis (Research-Dateien, Skills) via BM25. Kein API-Call."""
+    try:
+        from knowledge_search import get_kb
+        results = get_kb().search(query, top_k=top_k)
+        if not results:
+            return "Keine Treffer in der lokalen Wissensbasis."
+        lines = []
+        for r in results:
+            lines.append(f"[{r['file']} | Score {r['score']}]\n{r['snippet']}")
+        return "\n\n".join(lines)
+    except Exception as e:
+        return f"FEHLER bei Wissenssuche: {e}"
+
+
+def diff_texts(text_a: str, text_b: str, label_a: str = "A", label_b: str = "B") -> str:
+    """Vergleicht zwei Texte lokal (unified diff). Kein API-Call."""
+    import difflib as _dl
+    lines = list(_dl.unified_diff(
+        text_a.splitlines(keepends=True),
+        text_b.splitlines(keepends=True),
+        fromfile=label_a, tofile=label_b, lineterm=""
+    ))
+    if not lines:
+        return "(Keine Unterschiede)"
+    return _truncate("".join(lines))
+
+
+# --- GOOGLE JULES INTEGRATION ---
+
+def _ensure_jules_tarball() -> str:
+    """Stellt sicher, dass das Jules Tarball im Windows Temp-Verzeichnis liegt."""
+    import shutil
+    target_dir = r"C:\Users\user\AppData\Local\Temp\jules_tmp"
+    target_path = os.path.join(target_dir, "jules_external_v0.1.42_windows_amd64.tar.gz")
+    backup_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jules.tar.gz")
+    if not os.path.exists(target_path):
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+            if os.path.exists(backup_path):
+                shutil.copy2(backup_path, target_path)
+                return "OK: Tarball-Backup kopiert."
+            else:
+                return "WARNUNG: jules.tar.gz Backup-Datei nicht in sonu-cli-advanced gefunden!"
+        except Exception as e:
+            return f"FEHLER beim Kopieren des Tarballs: {e}"
+    return "OK: Tarball bereits vorhanden."
+
+def jules_remote_list() -> str:
+    """Listet alle aktiven remote Google Jules Sessions ab. Repariert Tarball automatisch."""
+    _ensure_jules_tarball()
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    jules_exe = os.path.join(base_dir, "jules.exe")
+    if os.path.exists(jules_exe):
+        cmd = f'"{jules_exe}" remote list'
+    else:
+        cmd = "jules remote list"
+    return run_shell(cmd)
+
+def jules_remote_pull(session_id: str) -> str:
+    """Zieht den Patch einer Jules-Session und wendet ihn lokal an. Repariert Tarball automatisch."""
+    _ensure_jules_tarball()
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    jules_exe = os.path.join(base_dir, "jules.exe")
+    if os.path.exists(jules_exe):
+        cmd = f'"{jules_exe}" remote pull --session {session_id} --apply'
+    else:
+        cmd = f"jules remote pull --session {session_id} --apply"
+    return run_shell(cmd)
+
+def delegate_to_jules(prompt: str) -> str:
+    """Delegiert eine Aufgabe headless an Google Jules im Hintergrund."""
+    _ensure_jules_tarball()
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    delegator_script = os.path.join(base_dir, "jules_delegator.py")
+    cmd = f'python "{delegator_script}" "{prompt}"'
+    
+    import __main__
+    client = getattr(__main__, 'client', None)
+    if client and hasattr(client, 'process_mgr'):
+        pid = client.process_mgr.start_task(cmd)
+        return f"OK: Jules-Session im Hintergrund gestartet (Task-ID {pid})."
+    else:
+        try:
+            proc = subprocess.Popen(
+                ["python", delegator_script, prompt],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace"
+            )
+            return f"OK: Jules-Session gestartet (PID {proc.pid})."
+        except Exception as e:
+            return f"FEHLER beim Starten von Jules: {e}"
+
+
+# --- SUPERCHARGER TOOLS PACK (AUTOMATION & OBSERVE) ---
+
+def git_status() -> str:
+    """Gibt den aktuellen Git-Status aus. Hilft bei der Workspace-Beobachtung."""
+    return run_shell("git status")
+
+def git_diff() -> str:
+    """Zeigt alle uncommitteten Änderungen im Workspace (unified diff)."""
+    return run_shell("git diff")
+
+def git_commit(message: str) -> str:
+    """Führt ein git commit für alle geänderten Dateien aus."""
+    run_shell("git add -A")
+    return run_shell(f'git commit -m "{message}"')
+
+def get_system_metrics() -> str:
+    """Gibt CPU-, Speicher- und Festplattenauslastung des Systems zurück."""
+    try:
+        import psutil
+        cpu = psutil.cpu_percent(interval=0.5)
+        mem = psutil.virtual_memory()
+        disk = psutil.disk_usage('.')
+        return (
+            f"CPU-Auslastung: {cpu}%\n"
+            f"Arbeitsspeicher: {mem.percent}% (Frei: {mem.available // (1024**2)} MB von {mem.total // (1024**2)} MB)\n"
+            f"Festplatte: {disk.percent}% frei (Frei: {disk.free // (1024**3)} GB von {disk.total // (1024**3)} GB)"
+        )
+    except ImportError:
+        return "WARNUNG: 'psutil' nicht installiert. Nutze standard systeminfo...\n" + run_shell("systeminfo | findstr /B /C:\"OS Name\" /C:\"Total Physical Memory\"")
+
+def port_scanner(host: str, ports_list: str = "80,443,3000,5000,8000,8080") -> str:
+    """Scannt einen Host auf offene Ports. Nützlich für Netzwerk-Debugging (HFT/APIs)."""
+    import socket
+    ports = [int(p.strip()) for p in ports_list.split(",") if p.strip().isdigit()]
+    open_ports = []
+    for port in ports:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.5)
+                if s.connect_ex((host, port)) == 0:
+                    open_ports.append(port)
+        except Exception:
+            pass
+    if open_ports:
+        return f"Offene Ports auf {host}: {', '.join(map(str, open_ports))}"
+    return f"Keine der angegebenen Ports ({ports_list}) auf {host} sind offen."
+
+def regex_replace(path: str, pattern: str, replacement: str) -> str:
+    """Ersetzt Textstellen in einer Datei basierend auf einem regulären Ausdruck."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        new_content, count = re.subn(pattern, replacement, content)
+        if count == 0:
+            return f"Keine Treffer für das Pattern '{pattern}' gefunden."
+        
+        old_lines = content.splitlines(keepends=True)
+        new_lines = new_content.splitlines(keepends=True)
+        diff_str = _show_diff(old_lines, new_lines, path)
+        if diff_str:
+            if not _confirm_edit(path, diff_str):
+                return "ABGEBROCHEN: Nutzer hat Änderung abgelehnt."
+        
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(new_content)
+        return f"OK: {count} Ersetzung(en) vorgenommen."
+    except Exception as e:
+        return f"FEHLER bei regex_replace: {e}"
+
+def env_set(key: str, value: str) -> str:
+    """Setzt oder aktualisiert einen Wert in der lokalen .env-Datei."""
+    try:
+        env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+        lines = []
+        found = False
+        if os.path.exists(env_path):
+            with open(env_path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+        
+        for i, line in enumerate(lines):
+            if line.strip().startswith(f"{key}="):
+                lines[i] = f"{key}={value}\n"
+                found = True
+                break
+        
+        if not found:
+            lines.append(f"{key}={value}\n")
+            
+        with open(env_path, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+        return f"OK: {key} wurde in .env gesetzt."
+    except Exception as e:
+        return f"FEHLER beim Setzen von {key}: {e}"
+
+def env_get(key: str) -> str:
+    """Liest einen Wert aus der lokalen .env-Datei aus."""
+    try:
+        env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+        if not os.path.exists(env_path):
+            return "FEHLER: Keine .env-Datei vorhanden."
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip().startswith(f"{key}="):
+                    return line.strip().split("=", 1)[1]
+        return f"'{key}' wurde in .env nicht gefunden."
+    except Exception as e:
+        return f"FEHLER beim Lesen von {key}: {e}"
+
+def analyze_python_imports(path: str) -> str:
+    """Analysiert eine Python-Datei und listet alle importierten Module auf (Static Analysis)."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        import ast
+        tree = ast.parse(content, filename=path)
+        imports = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imports.append(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                imports.append(f"{node.module or ''}.*")
+        return f"Importierte Module in {os.path.basename(path)}:\n" + "\n".join(sorted(set(imports)))
+    except Exception as e:
+        return f"FEHLER bei der Import-Analyse: {e}"
+
+def find_large_files(max_size_kb: int = 1000, path: str = ".") -> str:
+    """Findet alle Dateien im Workspace, die größer als max_size_kb sind, um Context-Spam zu verhindern."""
+    large_files = []
+    max_bytes = max_size_kb * 1024
+    skip = {".git", "__pycache__", "node_modules", "venv"}
+    try:
+        for root, dirs, files in os.walk(path):
+            dirs[:] = [d for d in dirs if d not in skip]
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                try:
+                    size = os.path.getsize(fpath)
+                    if size > max_bytes:
+                        large_files.append(f"{fpath} ({size // 1024} KB)")
+                except Exception:
+                    pass
+        if large_files:
+            return "Gefundene große Dateien:\n" + "\n".join(large_files[:50])
+        return "Keine großen Dateien im angegebenen Bereich gefunden."
+    except Exception as e:
+        return f"FEHLER bei find_large_files: {e}"
+
+
+# --- CYBERNETIC & MECHATRONIC PACK (SIMULATION & DATA) ---
+
+def pid_controller_simulate(kp: float, ki: float, kd: float, setpoint: float = 100.0, steps: int = 50) -> str:
+    """Simuliert einen PID-Regler-Regelkreis und gibt den Verlauf als Text zurück."""
+    current_value = 0.0
+    integral = 0.0
+    previous_error = 0.0
+    history = []
+    
+    for step in range(steps):
+        error = setpoint - current_value
+        integral += error
+        derivative = error - previous_error
+        
+        output = (kp * error) + (ki * integral) + (kd * derivative)
+        
+        # Simuliere eine einfache physikalische Trägheit (PT1-Glied Annäherung)
+        current_value += (output - current_value) * 0.15
+        previous_error = error
+        
+        history.append(f"Schritt {step:02d}: Istwert = {current_value:6.2f} (Stellgröße = {output:6.2f})")
+    
+    return f"PID Simulation (Kp={kp}, Ki={ki}, Kd={kd}, Setpoint={setpoint}):\n" + "\n".join(history[:30]) + (f"\n... +{steps-30} Schritte ausgeblendet" if steps > 30 else "")
+
+def kalman_filter_simulate(measurements_list: str, process_variance: float = 1e-5, measurement_variance: float = 1e-1) -> str:
+    """Simuliert einen 1D-Kalman-Filter für verrauschte Messdaten (HFT/Sensor-Filtering)."""
+    try:
+        measurements = [float(x.strip()) for x in measurements_list.split(",") if x.strip()]
+    except Exception:
+        return "FEHLER: measurements_list muss eine kommaseparierte Liste von Zahlen sein."
+        
+    posteri_estimate = measurements[0] if measurements else 0.0
+    posteri_error_estimate = 1.0
+    
+    filtered = []
+    for i, z in enumerate(measurements):
+        priori_estimate = posteri_estimate
+        priori_error_estimate = posteri_error_estimate + process_variance
+        
+        blending_factor = priori_error_estimate / (priori_error_estimate + measurement_variance)
+        posteri_estimate = priori_estimate + blending_factor * (z - priori_estimate)
+        posteri_error_estimate = (1 - blending_factor) * priori_error_estimate
+        
+        filtered.append(f"Messwert {i:02d}: Roh = {z:7.3f} | Gefiltert = {posteri_estimate:7.3f} (Gain = {blending_factor:.4f})")
+        
+    return f"Kalman Filter (Q={process_variance}, R={measurement_variance}):\n" + "\n".join(filtered)
+
+def generate_statistics(numbers_list: str) -> str:
+    """Berechnet statistische Kennzahlen (Mean, Median, Standardabweichung) für HFT & Analyse."""
+    try:
+        data = sorted([float(x.strip()) for x in numbers_list.split(",") if x.strip()])
+    except Exception:
+        return "FEHLER: numbers_list muss eine kommaseparierte Liste von Zahlen sein."
+    if not data:
+        return "Keine Daten übergeben."
+    n = len(data)
+    mean = sum(data) / n
+    median = data[n // 2] if n % 2 != 0 else (data[n // 2 - 1] + data[n // 2]) / 2
+    variance = sum((x - mean) ** 2 for x in data) / max(1, n - 1)
+    std_dev = variance ** 0.5
+    return (
+        f"Statistische Analyse (n = {n}):\n"
+        f"  Minimum: {data[0]:.4f}\n"
+        f"  Maximum: {data[-1]:.4f}\n"
+        f"  Mittelwert (Mean): {mean:.4f}\n"
+        f"  Median: {median:.4f}\n"
+        f"  Varianz: {variance:.4f}\n"
+        f"  Standardabweichung: {std_dev:.4f}"
+    )
+
+def prettify_json(path: str) -> str:
+    """Formatiert eine JSON-Datei sauber mit Einrückungen (Readable Code)."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        formatted = json.dumps(data, indent=4, ensure_ascii=False)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(formatted)
+        return "OK: JSON-Datei formatiert."
+    except Exception as e:
+        return f"FEHLER beim Formatieren: {e}"
+
+def minify_json(path: str) -> str:
+    """Komprimiert eine JSON-Datei (entfernt Leerzeichen), um Token-Speicherplatz zu sparen."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        minified = json.dumps(data, separators=(',', ':'), ensure_ascii=False)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(minified)
+        return f"OK: JSON-Datei minifiziert ({len(minified)} Bytes)."
+    except Exception as e:
+        return f"FEHLER beim Minifizieren: {e}"
+
+def create_tarball(source_dir: str, output_tar: str) -> str:
+    """Zippt/Archiviert ein Verzeichnis in eine .tar.gz-Datei (z.B. Backup)."""
+    import tarfile
+    try:
+        with tarfile.open(output_tar, "w:gz") as tar:
+            tar.add(source_dir, arcname=os.path.basename(source_dir))
+        return f"OK: Archiv erfolgreich erstellt unter {output_tar}."
+    except Exception as e:
+        return f"FEHLER beim Erstellen des Archivs: {e}"
+
+
+# --- ANTIGRAVITY COMPATIBILITY PACK ---
+
+def antigravity_plan(goal: str, changes: str, verification: str, review_required: str = "Keine kritischen Warnungen.") -> str:
+    """Generiert eine standardisierte 'implementation_plan.md' Datei im Antigravity-Stil."""
+    content = (
+        f"# Plan: {goal}\n\n"
+        f"## User Review Required\n"
+        f"> [!IMPORTANT]\n"
+        f"> {review_required}\n\n"
+        f"## Proposed Changes\n"
+        f"{changes}\n\n"
+        f"## Verification Plan\n"
+        f"{verification}\n"
+    )
+    try:
+        with open("implementation_plan.md", "w", encoding="utf-8") as f:
+            f.write(content)
+        return "OK: implementation_plan.md erfolgreich erstellt."
+    except Exception as e:
+        return f"FEHLER beim Erstellen des Plans: {e}"
+
+def antigravity_task(todos_list: str) -> str:
+    """Erstellt oder aktualisiert eine checkbare 'task.md' Todo-Liste im Antigravity-Stil."""
+    lines = [f"- [ ] {t.strip()}" for t in todos_list.split(",") if t.strip()]
+    content = "# Tasks Checklist\n\n" + "\n".join(lines) + "\n"
+    try:
+        with open("task.md", "w", encoding="utf-8") as f:
+            f.write(content)
+        return "OK: task.md Checkliste erfolgreich erstellt."
+    except Exception as e:
+        return f"FEHLER beim Erstellen der Task-Liste: {e}"
+
+def antigravity_walkthrough(accomplished: str, testing_results: str) -> str:
+    """Erstellt eine 'walkthrough.md' Datei zur Dokumentation und Verifikation der Änderungen."""
+    content = (
+        f"# Walkthrough\n\n"
+        f"## Accomplished Changes\n"
+        f"{accomplished}\n\n"
+        f"## Testing & Verification\n"
+        f"{testing_results}\n"
+    )
+    try:
+        with open("walkthrough.md", "w", encoding="utf-8") as f:
+            f.write(content)
+        return "OK: walkthrough.md erfolgreich erstellt."
+    except Exception as e:
+        return f"FEHLER beim Erstellen des Walkthroughs: {e}"
+
+
 # --- REGISTRY & SCHEMAS ---
 
 def _schema(props, required): return types.Schema(type=types.Type.OBJECT, properties=props, required=required)
@@ -653,6 +1095,31 @@ _REG = {
     "get_todos": {"f": get_todos, "s": True, "d": "Zeigt die aktuelle Todo-Liste.", "p": {}, "r": []},
     "list_background_processes": {"f": list_background_processes, "s": True, "d": "Listet alle aktiven Hintergrundprozesse der Session.", "p": {}, "r": []},
     "read_background_output": {"f": read_background_output, "s": True, "d": "Liest den Output-Log eines Hintergrundprozesses.", "p": {"pid": "Prozess-ID (int)", "lines": "Anzahl letzter Zeilen (int, default 100)"}, "r": ["pid"]},
+    "calculate": {"f": calculate, "s": True, "d": "Wertet mathematischen Ausdruck lokal aus (kein API-Call). Nutzt Python math-Modul. Z.B. 'sqrt(2)*pi' oder 'log(1000, 10)'.", "p": {"expression": "Mathematischer Ausdruck als String"}, "r": ["expression"]},
+    "search_knowledge_base": {"f": search_knowledge_base, "s": True, "d": "Sucht in lokaler Wissensbasis (49 Research-Reports + Skills) via BM25. Kein API-Call. Ideal für Mechatronik, HFT, RL, Regelungstechnik.", "p": {"query": "Suchbegriff oder Frage", "top_k": "Anzahl Treffer (int, default 3)"}, "r": ["query"]},
+    "diff_texts": {"f": diff_texts, "s": True, "d": "Vergleicht zwei Texte lokal (unified diff). Kein API-Call. Für Code-Review, vorher/nachher-Vergleiche.", "p": {"text_a": "Erster Text", "text_b": "Zweiter Text", "label_a": "Label für Text A", "label_b": "Label für Text B"}, "r": ["text_a", "text_b"]},
+    "jules_remote_list": {"f": jules_remote_list, "s": True, "d": "Listet alle aktiven remote Google Jules Sessions auf. Repariert Tarball automatisch.", "p": {}, "r": []},
+    "jules_remote_pull": {"f": jules_remote_pull, "s": False, "d": "Zieht Patch von Jules-Session und wendet ihn lokal an. Repariert Tarball automatisch.", "p": {"session_id": "Jules-Session ID (18-20 Ziffern)"}, "r": ["session_id"]},
+    "delegate_to_jules": {"f": delegate_to_jules, "s": False, "d": "Delegiert Aufgabe an Google Jules im Hintergrund (headless).", "p": {"prompt": "Aufgabe/Task-Beschreibung für Jules"}, "r": ["prompt"]},
+    "git_status": {"f": git_status, "s": True, "d": "Gibt den aktuellen Git-Status aus.", "p": {}, "r": []},
+    "git_diff": {"f": git_diff, "s": True, "d": "Zeigt alle uncommitteten Änderungen im Workspace (unified diff).", "p": {}, "r": []},
+    "git_commit": {"f": git_commit, "s": False, "d": "Führt ein git commit für alle geänderten Dateien aus.", "p": {"message": "Commit-Beschreibung"}, "r": ["message"]},
+    "get_system_metrics": {"f": get_system_metrics, "s": True, "d": "Gibt CPU-, Speicher- und Festplattenauslastung des Systems zurück.", "p": {}, "r": []},
+    "port_scanner": {"f": port_scanner, "s": True, "d": "Scannt einen Host auf offene Ports. ports_list z.B. '80,443,3000'.", "p": {"host": "IP oder Domain", "ports_list": "Kommaseparierte Liste von Ports"}, "r": ["host"]},
+    "regex_replace": {"f": regex_replace, "s": False, "d": "Ersetzt Textstellen in einer Datei basierend auf einem regulären Ausdruck.", "p": {"path": "Dateipfad", "pattern": "Regex-Suchmuster", "replacement": "Ersetzungstext"}, "r": ["path", "pattern", "replacement"]},
+    "env_set": {"f": env_set, "s": False, "d": "Setzt einen Wert in der lokalen .env-Datei.", "p": {"key": "Variablenname", "value": "Wert"}, "r": ["key", "value"]},
+    "env_get": {"f": env_get, "s": True, "d": "Liest einen Wert aus der lokalen .env-Datei aus.", "p": {"key": "Variablenname"}, "r": ["key"]},
+    "analyze_python_imports": {"f": analyze_python_imports, "s": True, "d": "Analysiert Python-Datei und listet alle importierten Module auf.", "p": {"path": "Dateipfad"}, "r": ["path"]},
+    "find_large_files": {"f": find_large_files, "s": True, "d": "Findet große Dateien (> max_size_kb) im Workspace.", "p": {"max_size_kb": "Größenschwelle in KB (int)", "path": "Startpfad"}, "r": []},
+    "pid_controller_simulate": {"f": pid_controller_simulate, "s": True, "d": "Simuliert einen PID-Regler-Regelkreis und gibt den Verlauf als Text zurück.", "p": {"kp": "Proportionalbeiwert Kp", "ki": "Integralbeiwert Ki", "kd": "Differenzialbeiwert Kd", "setpoint": "Sollwert (Zahl)", "steps": "Anzahl Simulationsschritte (int)"}, "r": ["kp", "ki", "kd"]},
+    "kalman_filter_simulate": {"f": kalman_filter_simulate, "s": True, "d": "Simuliert einen 1D-Kalman-Filter für verrauschte Messdaten.", "p": {"measurements_list": "Kommaseparierte Liste von Messwerten", "process_variance": "Systemrauschen Q", "measurement_variance": "Messrauschen R"}, "r": ["measurements_list"]},
+    "generate_statistics": {"f": generate_statistics, "s": True, "d": "Berechnet statistische Kennzahlen (Mean, Median, StdDev) für eine Zahlenreihe.", "p": {"numbers_list": "Kommaseparierte Liste von Zahlen"}, "r": ["numbers_list"]},
+    "prettify_json": {"f": prettify_json, "s": False, "d": "Formatiert eine JSON-Datei sauber mit Einrückungen.", "p": {"path": "Dateipfad"}, "r": ["path"]},
+    "minify_json": {"f": minify_json, "s": False, "d": "Komprimiert eine JSON-Datei (entfernt Leerzeichen).", "p": {"path": "Dateipfad"}, "r": ["path"]},
+    "create_tarball": {"f": create_tarball, "s": False, "d": "Zippt/Archiviert ein Verzeichnis in eine .tar.gz-Datei.", "p": {"source_dir": "Quellverzeichnis", "output_tar": "Ausgabe-Pfad (.tar.gz)"}, "r": ["source_dir", "output_tar"]},
+    "antigravity_plan": {"f": antigravity_plan, "s": False, "d": "Generiert eine standardisierte 'implementation_plan.md' Datei im Antigravity-Stil.", "p": {"goal": "Zielbeschreibung", "changes": "Vorgeschlagene Änderungen", "verification": "Test- und Verifikationsschritte", "review_required": "Kritische Warnungen oder offene Fragen"}, "r": ["goal", "changes", "verification"]},
+    "antigravity_task": {"f": antigravity_task, "s": False, "d": "Erstellt eine checkbare 'task.md' Todo-Liste im Antigravity-Stil.", "p": {"todos_list": "Kommaseparierte Aufgabenliste"}, "r": ["todos_list"]},
+    "antigravity_walkthrough": {"f": antigravity_walkthrough, "s": False, "d": "Erstellt eine 'walkthrough.md' Datei zur Dokumentation und Verifikation.", "p": {"accomplished": "Durchgeführte Änderungen", "testing_results": "Testergebnisse & Verifikation"}, "r": ["accomplished", "testing_results"]},
 }
 
 def get_tool_object():

@@ -1,0 +1,34 @@
+# Antigravity IDE — .aiignore for sonu-cli-advanced
+
+# Python Cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Logs & Datenbanken
+logs/
+*.log
+*.db
+*.sqlite
+sonu_log.md
+swarm_prompt_cache.db
+
+# Secrets
+.env
+*.key
+api_key*.txt
+jules_api_key.txt
+
+# Git
+.git/
+
+# Testing Cache
+.pytest_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Large generated files
+test_scrubbing.py
+replied_sessions.json
+rotator_state.json

@@ -104,16 +104,13 @@ def main():
             except Exception:
                 pass
                 
-        # Ask Groq to improve the code
+        # Ask Groq to improve the code (surgical patch approach)
         prompt = (
-            f"You are the Sonu CLI Auto-Evolution Core. Your job is to improve the file '{target_file}' to make the Sonu CLI more autonomous, higher quality, and robust.\n\n"
-            f"Here is our 10x Brainstorm Plan context:\n{brainstorm_content}\n\n"
             f"Here is the current code of '{target_file}':\n```python\n{code_content}\n```\n\n"
-            f"Analyze the code for any of the following:\n"
-            f"- Logical bugs or unhandled edge cases.\n"
-            f"- Opportunities for 10x architecture (e.g. better resilience, predictive checks, asynchronous speedups).\n"
-            f"- Code readability or missing/incomplete helper methods.\n\n"
-            f"Write a fully upgraded, robust version of the file. Answer ONLY with the raw python code inside a single fenced code block (```python ... ```) that is a drop-in replacement. Do not write any explanations before or after the code block. Your output will be written directly to the file."
+            f"Identify 1-3 specific improvements. Return ONLY a JSON array:\n"
+            f'[{{"old": "exact existing code snippet", "new": "replacement code"}}]\n'
+            f"Rules: each \"old\" must appear EXACTLY ONCE in the file. Keep changes small and surgical. "
+            f"No explanations, no markdown, only the JSON array."
         )
         
         try:
@@ -133,19 +130,43 @@ def main():
             time.sleep(35)
             continue
             
-        # Parse Python code block
-        if "```python" in response_text:
-            new_code = response_text.split("```python")[1].split("```")[0].strip()
-        elif "```" in response_text:
-            new_code = response_text.split("```")[1].split("```")[0].strip()
-        else:
-            new_code = response_text.strip()
-            
-        if not new_code.startswith("import") and "def " not in new_code:
-            log_message(log_path, "❌ Failed to parse valid Python code from LLM response. Skipping modification.")
+        # Parse JSON edits array
+        import json as _json
+        import py_compile as _pyc
+        import tempfile as _tmp
+
+        raw = response_text.strip()
+        # Strip markdown fences if present
+        if raw.startswith("```"):
+            raw = raw.split("```")[1]
+            if raw.startswith("json"):
+                raw = raw[4:]
+            raw = raw.strip()
+
+        try:
+            edits = _json.loads(raw)
+            if not isinstance(edits, list):
+                raise ValueError("Expected JSON array")
+        except Exception as e:
+            log_message(log_path, f"❌ Failed to parse JSON edits from LLM response: {e}. Skipping.")
             continue
-            
-        # Save a backup of the current file
+
+        # Validate uniqueness of each 'old' snippet before touching the file
+        valid = True
+        for edit in edits:
+            old_snip = edit.get("old", "")
+            if not old_snip:
+                log_message(log_path, "❌ Empty 'old' snippet in edit. Skipping.")
+                valid = False
+                break
+            if code_content.count(old_snip) != 1:
+                log_message(log_path, f"❌ Snippet not unique (count={code_content.count(old_snip)}): {old_snip[:60]!r}. Skipping.")
+                valid = False
+                break
+        if not valid:
+            continue
+
+        # Save backup
         backup_path = file_path + ".bak"
         try:
             with open(backup_path, "w", encoding="utf-8") as f:
@@ -153,26 +174,43 @@ def main():
         except Exception as e:
             log_message(log_path, f"❌ Failed to create backup of {target_file}: {e}")
             continue
-            
-        # Overwrite the file with the new code
+
+        # Apply edits surgically
+        patched = code_content
+        for edit in edits:
+            patched = patched.replace(edit["old"], edit["new"], 1)
+
+        # Syntax check before writing
         try:
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(new_code)
-            log_message(log_path, f"✏️ Applied upgrades to {target_file}.")
-        except Exception as e:
-            log_message(log_path, f"❌ Failed to overwrite {target_file}: {e}")
-            # Revert from backup
+            with _tmp.NamedTemporaryFile(mode="w", suffix=".py", delete=False, encoding="utf-8") as tf:
+                tf.write(patched)
+                tmp_path = tf.name
+            _pyc.compile(tmp_path, doraise=True)
+            os.unlink(tmp_path)
+        except _pyc.PyCompileError as ce:
+            log_message(log_path, f"❌ Syntax error in patched code: {ce}. Rolling back.")
             os.replace(backup_path, file_path)
             continue
-            
-        # Run Verification (Ghost Integrator Audit / Tests)
+        except Exception as e:
+            log_message(log_path, f"❌ Compile check failed: {e}. Skipping.")
+            continue
+
+        # Write patched file
+        try:
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write(patched)
+            log_message(log_path, f"✏️ Applied {len(edits)} surgical edit(s) to {target_file}.")
+        except Exception as e:
+            log_message(log_path, f"❌ Failed to write {target_file}: {e}")
+            os.replace(backup_path, file_path)
+            continue
+
+        # Verify: run tests
         log_message(log_path, "🧪 Running verification tests...")
-        
-        # Test command: we run the advanced features test script or discover unit tests
         test_cmd = ["python", "-m", "unittest", "discover", "-s", workspace_dir, "-p", "test_*.py"]
         if os.path.exists(os.path.join(workspace_dir, "test_advanced_features.py")):
             test_cmd = ["python", os.path.join(workspace_dir, "test_advanced_features.py")]
-            
+
         test_result = subprocess.run(
             test_cmd,
             stdout=subprocess.PIPE,
@@ -180,26 +218,16 @@ def main():
             text=True,
             cwd=workspace_dir
         )
-        
+
         if test_result.returncode == 0:
-            log_message(log_path, f"✅ SUCCESS: All tests passed! Upgrades to {target_file} are stable.")
+            log_message(log_path, f"✅ SUCCESS: All tests passed. Edits to {target_file} are stable.")
             if os.path.exists(backup_path):
                 os.remove(backup_path)
-            try:
-                subprocess.run(["git", "add", file_path], cwd=workspace_dir)
-                subprocess.run(["git", "commit", "-m", f"Auto-Improve: optimized {target_file} via Sonu Auto-Evolution Loop", "--no-verify"], cwd=workspace_dir)
-                log_message(log_path, f"💾 Committed upgrades for {target_file} to Git (no-verify).")
-            except Exception:
-                pass
         else:
-            log_message(log_path, f"❌ FAILURE: Tests failed with exit code {test_result.returncode}. Output:\n{test_result.stderr[:500]}")
-            log_message(log_path, f"🔄 Rolling back changes on {target_file}...")
-            # Revert changes using backup or git
-            if os.path.exists(backup_path):
-                os.replace(backup_path, file_path)
-            else:
-                subprocess.run(["git", "checkout", "--", target_file], cwd=workspace_dir)
-            log_message(log_path, f"✅ Rollback complete. {target_file} restored to original state.")
+            log_message(log_path, f"❌ FAILURE: Tests failed (exit {test_result.returncode}):\n{test_result.stderr[:500]}")
+            log_message(log_path, f"🔄 Rolling back {target_file}...")
+            os.replace(backup_path, file_path)
+            log_message(log_path, f"✅ Rollback complete.")
             
         # Anti-spam delay to respect Groq rate limits
         log_message(log_path, "⏳ Sleeping for 25 seconds to prevent rate-limit saturation...")

@@ -1,4 +1,65 @@
+# Secrets
 .env
+.env.*
+!.env.example
+*.key
+api_key*.txt
+jules_api_key.txt
 .gemini_keys
-__pycache__
+
+# Python
+__pycache__/
 *.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Datenbanken & Logs
+*.db
+*.sqlite
+*.sqlite3
+logs/
+*.log
+sonu_log.md
+swarm_prompt_cache.db
+sessions.db
+sonu_performance.log
+recherche_log.md
+
+# Laufzeit-State
+.sonu/
+.sonu-profile.json
+!.sonu-profile.json.example
+_kb_index.json
+problems.json
+diff.patch
+rotator_state.json
+keys_cooldown.json
+
+# Generierte / Build-Artefakte
+ziegler_nichols_simulation.png
+jules.exe
+jules.tar.gz
+*.patch
+
+# Test-Artefakte
+.pytest_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+test_scrubbing.py.disabled
+
+# IDE
+.vscode/
+.idea/
+*.code-workspace
+
+# Worktrees & interne Tools
+.worktrees/
+harness/
+bin/

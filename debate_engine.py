@@ -1,7 +1,6 @@
 import concurrent.futures
-import threading
-import json
 import logging
+import os
 import re
 from collections import defaultdict
 
@@ -11,7 +10,9 @@ class GroupDebateEngine:
         self.ui = ui
         self.logger = logging.getLogger("GroupDebateEngine")
         # Ensure we have a way to invoke providers
-        self.providers = ["gemini", "openrouter", "groq"]
+        _all = ["gemini", "groq"]  # max 2 — openrouter kostet extra Quota
+        _cap = int(os.environ.get("DEBATE_MAX_PROVIDERS", "2"))
+        self.providers = _all[:_cap]
 
     def _get_provider_response(self, provider, prompt, role_instruction):
         """Helper to get a response from a specific provider."""

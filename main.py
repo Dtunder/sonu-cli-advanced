@@ -89,6 +89,31 @@ KNOWN_SLASH_COMMANDS = [
     "/router",
     "/clear",
     "/exit",
+    # New features
+    "/undo",
+    "/export",
+    "/compact",
+    "/pin",
+    "/unpin",
+    "/multiline",
+    "/search",
+    "/save",
+    "/load",
+    "/set",
+    "/summarize",
+    "/retry",
+    "/diff",
+    "/count",
+    "/alias",
+    "/theme",
+    "/clip",
+    "/pwd", "/cd", "/ls", "/run", "/open",
+    "/temp", "/sys", "/inject", "/forget",
+    "/tag", "/note", "/stats", "/raw", "/width",
+    "/pipe", "/template", "/templates", "/ask",
+    "/word", "/tee", "/quiet", "/env",
+    "/calc", "/reload", "/cache", "/gc", "/time",
+    "/quota",
 ]
 
 
@@ -145,7 +170,7 @@ def main():
 
     # --- DOCTOR MODE ---
     if any(arg in ("--doctor", "-d") for arg in sys.argv):
-        ui.show_info("[bold blue]Sonu CLI Diagnostic Tool (Doctor Mode)[/bold blue]")
+        ui.show_info("[bold blue]Gemini CLI Diagnostic Tool (Doctor Mode)[/bold blue]")
         import os
         import subprocess
         from rich.table import Table
@@ -174,10 +199,12 @@ def main():
             table.add_row("Crucial Imports", "[red]✗[/red]", f"Missing: {', '.join(missing)}")
 
         # 3. Env File Check
-        env_exists = os.path.exists(".env")
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        env_path = os.path.join(base_dir, ".env")
+        env_exists = os.path.exists(env_path)
         if env_exists:
             from dotenv import dotenv_values
-            env_vars = dotenv_values(".env")
+            env_vars = dotenv_values(env_path)
             has_key = "GEMINI_API_KEY" in env_vars or "GEMINI_KEY_POOL" in env_vars
             table.add_row(".env File", "[green]✓[/green]", "Found & accessible")
             table.add_row("Gemini Keys", "[green]✓[/green]" if has_key else "[red]✗[/red]", "Keys present" if has_key else "No keys found")
@@ -197,7 +224,8 @@ def main():
         try:
             with ui.show_spinner("Testing genai.Client initialization..."):
                 c = SonuClient()
-                if c.client:
+                c._ensure_client()
+                if c._client:
                     ui.show_info("[bold green]✓ Client initialized successfully.[/bold green]")
                 else:
                     ui.show_info("[bold yellow]! Client initialized without Gemini key.[/bold yellow]")
@@ -247,18 +275,32 @@ def main():
     try:
         # Standardmodell
         client = SonuClient()
-        if not task_description:
-            pool = client.key_pool
-            healthy = sum(1 for i in range(pool.count()) if pool.is_available(i))
-            ui.console.print(f"[dim]{client.model_name}  ·  {healthy}/{pool.count()} keys[/dim]")
-            ui.console.print()
+
     except Exception as e:
         ui.show_error(f"Fehler bei der Initialisierung: {str(e)}")
         sys.exit(1)
 
+    client.prewarm()
+
     from storage import StorageManager
     storage = StorageManager()
     session_turns = []
+
+    # Feature 18: session greeting with memory summary
+    if not task_description:
+        try:
+            import os as _os_greet
+            _icount = storage.interaction_count
+            if _icount > 0:
+                _sonu_md = _os_greet.path.expanduser("~/.sonu/SONU.md")
+                _mem_note = ""
+                if _os_greet.path.exists(_sonu_md):
+                    with open(_sonu_md, encoding="utf-8") as _mf:
+                        _first5 = "".join(_mf.readline() for _ in range(5)).strip()
+                    _mem_note = f" Gedächtnis geladen: [dim cyan]~/.sonu/SONU.md[/dim cyan]"
+                ui.show_info(f"Willkommen zurück! [bold green]{_icount}[/bold green] Interaktionen bisher.{_mem_note}")
+        except Exception:
+            pass
 
     if task_description:
         try:
@@ -272,33 +314,82 @@ def main():
     # Lazy import for prompt_toolkit
     from prompt_toolkit import prompt
     from prompt_toolkit.formatted_text import FormattedText
+    from prompt_toolkit.history import FileHistory
+    from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 
     def _make_prompt():
-        """Dynamischer Prompt: zeigt Modell + aktiven Key."""
-        model_short = client.model_name.replace("gemini-", "").replace("-flash", "f").replace("-lite", "l")
-        pool = client.key_pool
-        n = pool.active_index() + 1
-        total = pool.count()
+        """Minimaler Prompt wie bei Gemini CLI."""
         return FormattedText([
-            ("class:model", f" {model_short}"),
-            ("class:sep", " ·"),
-            ("class:key", f" k{n}/{total}"),
-            ("class:sep", " › "),
-            ("", ""),
+            ("", "> "),
         ])
 
+
     from prompt_toolkit.styles import Style
-    _prompt_style = Style.from_dict({
-        "model": "ansibrightcyan",
-        "sep": "ansigray",
-        "key": "ansigreen",
-    })
+    from prompt_toolkit.completion import WordCompleter
+    import re as _re_complete
+
+    _THEMES = {
+        "dark": {"bottom-toolbar": "bg:#1a1a2e #888888"},
+        "hacker": {"bottom-toolbar": "bg:#000000 #00ff00"},
+        "light": {"bottom-toolbar": "bg:#ffffff #333333"},
+    }
+    _prompt_style = Style.from_dict(_THEMES["dark"])
+
+    # Load saved theme
+    import os as _os_theme
+    _theme_file = _os_theme.path.expanduser("~/.sonu/theme.txt")
+    try:
+        with open(_theme_file, encoding="utf-8") as _tf:
+            _saved_theme = _tf.read().strip()
+            if _saved_theme in _THEMES:
+                _prompt_style = Style.from_dict(_THEMES[_saved_theme])
+    except Exception:
+        pass
+
+    _cmd_completer = WordCompleter(KNOWN_SLASH_COMMANDS, pattern=_re_complete.compile(r'(/\w*)'), sentence=True)
+
+    import os as _os_hist
+    _history_file = _os_hist.path.expanduser("~/.sonu/prompt_history")
+    _os_hist.makedirs(_os_hist.path.dirname(_history_file), exist_ok=True)
+    _history = FileHistory(_history_file)
+
+    _session_tokens = [0]  # list for closure mutation
+    _multiline = [False]   # Feature 5: multiline toggle
+    _style_holder = [_prompt_style]  # Feature 15: theme holder (mutable for theme switching)
+
+    # Feature 14: load aliases
+    import json as _json_alias
+    import os as _os_alias
+    _aliases_file = _os_alias.path.expanduser("~/.sonu/aliases.json")
+    try:
+        with open(_aliases_file, encoding="utf-8") as _af:
+            _aliases: dict = _json_alias.load(_af)
+    except Exception:
+        _aliases: dict = {}
+
+    def _make_toolbar():
+        model_short = client.model_name.replace("gemini-", "g-").replace("-flash", "f").replace("-lite", "l")
+        pool = client.key_pool
+        healthy = sum(1 for i in range(pool.count()) if pool.is_available(i))
+        skill = client.skills_mgr.active_skill or "—"
+        tc = getattr(client, "_tool_call_count", 0)
+        return FormattedText([
+            ("class:bottom-toolbar", f"  ~{_session_tokens[0]:,} tok · keys {healthy}/{pool.count()} · skill: {skill} · tools: {tc}  "),
+        ])
 
     while True:
         try:
             # Eingabe über prompt_toolkit mit Fallback auf standard input()
             try:
-                user_input = prompt(_make_prompt, style=_prompt_style)
+                user_input = prompt(
+                    _make_prompt,
+                    style=_style_holder[0],
+                    bottom_toolbar=_make_toolbar,
+                    history=_history,
+                    auto_suggest=AutoSuggestFromHistory(),
+                    completer=_cmd_completer,
+                    multiline=_multiline[0],
+                )
             except Exception:
                 user_input = input("› ")
 
@@ -307,6 +398,12 @@ def main():
 
             if not cmd:
                 continue
+
+            # Feature 14: alias expansion
+            _alias_head = cmd.split(maxsplit=1)[0]
+            if _alias_head in _aliases:
+                _alias_tail = cmd[len(_alias_head):].strip()
+                cmd = _aliases[_alias_head] + (" " + _alias_tail if _alias_tail else "")
 
             # Überprüfung auf Slash-Befehle oder klassische Exit-Befehle
             if cmd.lower() in ["exit", "quit", "beenden", "/exit"]:
@@ -398,7 +495,7 @@ def main():
                     except Exception as e:
                         ui.show_error(str(e))
                         continue
-                print("\nVerfügbare Sonu Modelle:")
+                print("\nVerfügbare Gemini Modelle:")
                 for m in models:
                     print(f"  • {m}")
                 print()
@@ -427,6 +524,24 @@ def main():
                     f"Log-Datei: [cyan]{path}[/cyan]\n"
                     f"  Anzahl bisheriger Interaktionen: [bold green]{count}[/bold green]"
                 )
+                continue
+
+            elif cmd == "/copy":
+                ui.stop_thinking()
+                last = storage.get_last_response()
+                if last:
+                    try:
+                        import pyperclip as _pyperclip
+                        _pyperclip.copy(last)
+                    except ImportError:
+                        import subprocess as _sub
+                        _sub.run(["clip"], input=last.encode("utf-16-le"), check=False)
+                    except Exception as e:
+                        ui.show_error(f"Clipboard-Fehler: {e}")
+                    else:
+                        ui.show_info(f"[green]Kopiert[/green] ({len(last)} Zeichen in Clipboard)")
+                else:
+                    ui.show_info("Kein letzter Response vorhanden.")
                 continue
 
             elif cmd.startswith("/provider"):
@@ -595,7 +710,7 @@ def main():
                     ok = toggle_job(int(parts[2]), subcmd == "enable")
                     print(f"OK: Job {parts[2]} {'aktiviert' if subcmd == 'enable' else 'deaktiviert'}." if ok else "FEHLER: Job nicht gefunden.")
                 elif subcmd == "test":
-                    notify("Sonu Benachrichtigung", "Test-Benachrichtigung erfolgreich!")
+                    notify("Gemini Benachrichtigung", "Test-Benachrichtigung erfolgreich!")
                     ui.show_info("Test-Benachrichtigung gesendet.")
                 else:
                     ui.show_info("[bold]Schedule Befehle:[/bold]\n"
@@ -620,7 +735,7 @@ def main():
                     else:
                         client.plan_mode.enter()
                         client._config_cache = None
-                        ui.show_info("Plan Mode [bold yellow]aktiviert[/bold yellow]. Sonu produziert nur Pläne — tippe 'ja' zum Genehmigen.")
+                        ui.show_info("Plan Mode [bold yellow]aktiviert[/bold yellow]. Gemini produziert nur Pläne — tippe 'ja' zum Genehmigen.")
                 elif parts[1].strip().lower() in ("off", "exit", "deactivate", "aus"):
                     client.plan_mode.exit()
                     client._config_cache = None
@@ -740,7 +855,7 @@ def main():
                 minutes = 60
                 if len(parts) > 1:
                     try:
-                        minutes = int(parts[1].strip())
+                      minutes = int(parts[1].strip())
                     except ValueError:
                         ui.show_error("Ungültige Zeit. Beispiel: /selfimprove 60")
                         continue
@@ -750,7 +865,7 @@ def main():
                 try:
                     tid = client.process_mgr.start_task(bg_cmd)
                     ui.show_info(
-                        f"🔁 Selbstverbesserungs-Loop gestartet (Task-ID [bold yellow]{tid}[/bold yellow]) — {minutes} Minuten via Groq.\n"
+                        f"🔁 Selbstverbesserurungs-Loop gestartet (Task-ID [bold yellow]{tid}[/bold yellow]) — {minutes} Minuten via Groq.\n"
                         f"Live beobachten: [yellow]/bg watch {tid}[/yellow]   "
                         f"Log: [yellow]/bg output {tid}[/yellow]   "
                         f"Stoppen: [yellow]/bg kill {tid}[/yellow]"
@@ -954,8 +1069,8 @@ def main():
                 try:
                     tid = client.process_mgr.start_task(_lcmd)
                     ui.show_info(
-                        f"Sonu Auto-Evolution Loop gestartet für [bold yellow]{duration} Minuten[/bold yellow] (Task-ID [bold yellow]{tid}[/bold yellow]).\n"
-                        f"Sonu nutzt exklusiv deinen Groq API Key zur token-schonenden Selbstoptimierung.\n"
+                        f"Gemini Auto-Evolution Loop gestartet für [bold yellow]{duration} Minuten[/bold yellow] (Task-ID [bold yellow]{tid}[/bold yellow]).\n"
+                        f"Gemini nutzt exklusiv deinen Groq API Key zur token-schonenden Selbstoptimierung.\n"
                         f"Verfolge den Fortschritt live mit: [yellow]/bg output {tid}[/yellow] oder [yellow]/bg watch {tid}[/yellow]"
                     )
                 except Exception as e:
@@ -974,9 +1089,11 @@ def main():
                     try:
                         tid = client.process_mgr.start_task(_wcmd)
                         ui.show_info(
-                            f"Sonu Watchdog aktiv für [cyan]{_target}[/cyan] (Task-ID [bold yellow]{tid}[/bold yellow]).\n"
-                            f"Absturz → Sonu analysiert & fixt automatisch. Status: [yellow]/bg output {tid}[/yellow]."
+                            f"Gemini Watchdog aktiv für [cyan]{_target}[/cyan] (Task-ID [bold yellow]{tid}[/bold yellow]).\n"
+                            f"Absturz → Gemini analysiert & fixt automatisch. Status: [yellow]/bg output {tid}[/yellow]."
                         )
+
+
                     except Exception as e:
                         ui.show_error(f"Watchdog-Start fehlgeschlagen: {str(e)}")
                 continue
@@ -1034,10 +1151,34 @@ def main():
                             for turn in data.get("turns", [])[:20]:
                                 print(f"\nDu: {turn.get('user','')}")
                                 resp = turn.get('sonu','')
-                                print(f"Sonu: {resp[:300]}{'...' if len(resp) > 300 else ''}")
+                                print(f"Gemini: {resp[:300]}{'...' if len(resp) > 300 else ''}")
                             print()
                         except Exception as e:
                             ui.show_error(str(e))
+                continue
+
+            elif cmd.startswith("/know"):
+                query = cmd[len("/know"):].strip()
+                if not query:
+                    ui.print_info("/know <Suchbegriff>  — lokale Wissenssuche (kein API-Call)")
+                else:
+                    try:
+                        from knowledge_search import get_kb
+                        from rich.table import Table
+                        results = get_kb().search(query, top_k=5)
+                        if not results:
+                            ui.print_info("Keine Treffer in der lokalen Wissensbasis.")
+                        else:
+                            t = Table(title=f"[cyan]Lokale Wissenssuche: {query}[/cyan]", show_lines=True)
+                            t.add_column("Datei", style="green", no_wrap=True)
+                            t.add_column("Score", style="yellow", width=7)
+                            t.add_column("Snippet", style="white")
+                            for r in results:
+                                t.add_row(r["file"], str(r["score"]), r["snippet"][:120])
+                            from rich.console import Console
+                            Console().print(t)
+                    except Exception as e:
+                        ui.print_error(f"Fehler bei Wissenssuche: {e}")
                 continue
 
             elif cmd.startswith("/refactor"):
@@ -1197,11 +1338,46 @@ def main():
                     ui.console.print(f"  [bold]Total:[/bold] [green]${total_cost:.6f}[/green]")
                 continue
 
+            elif cmd == "/quota":
+                ui.stop_thinking()
+                import os as _os_q
+                current_state = _os_q.getenv("QUOTA_SAVER", "true").lower() == "true"
+                new_state = not current_state
+                _os_q.environ["QUOTA_SAVER"] = "true" if new_state else "false"
+                
+                # Dynamically update the module complexity threshold in ai_classifier
+                try:
+                    import ai_classifier
+                    ai_classifier.COMPLEXITY_THRESHOLD = 75 if new_state else 50
+                except Exception:
+                    pass
+                
+                state_str = "[bold green]ON[/bold green]" if new_state else "[bold red]OFF[/bold red]"
+                threshold_str = "75" if new_state else "50"
+                ui.show_info(
+                    f"Quota-Saver Modus gewechselt!\n"
+                    f"  Status: {state_str}\n"
+                    f"  Komplexitäts-Schwellwert: [bold cyan]{threshold_str}[/bold cyan]"
+                )
+                continue
+
             elif cmd.startswith("/router"):
                 ui.stop_thinking()
                 pool = client.key_pool
                 healthy = sum(1 for i in range(pool.count()) if pool.is_available(i))
-                ui.show_info(f"Modell: [bold]{client.model_name}[/bold] | Keys: {healthy}/{pool.count()} verfuegbar")
+                dead = sum(1 for i in range(pool.count()) if not pool.is_available(i))
+                cells = getattr(client, '_model_pool', None)
+                free_cells = cells.available_cells() if cells else "?"
+                total_cells = pool.count() * 4  # 4 Modelle
+                from rich.table import Table
+                tbl = Table(title="Router Status", show_header=True)
+                tbl.add_column("Item"); tbl.add_column("Wert", style="cyan")
+                tbl.add_row("Aktives Modell", client.model_name)
+                tbl.add_row("Keys gesund/tot", f"{healthy}/{dead}")
+                tbl.add_row("Quota-Zellen frei", f"{free_cells}/{total_cells}")
+                sr = getattr(client, '_smart_router', None)
+                tbl.add_row("Smart Router", "✓ aktiv" if sr else "✗ aus")
+                ui.console.print(tbl)
                 continue
 
             elif cmd.startswith("/swarm"):
@@ -1223,6 +1399,701 @@ def main():
                         ui.display_response(result["best"])
                 continue
 
+            # === NEW FEATURES (1-20) ===
+
+            elif cmd == "/undo":
+                # Feature 1: Remove last turn from history
+                ui.stop_thinking()
+                _hist = client.get_history()
+                if len(_hist) >= 2:
+                    _hist_trimmed = _hist[:-2]
+                    client.reset_chat(history=_hist_trimmed)
+                    if session_turns:
+                        session_turns.pop()
+                    ui.show_info(f"Letzter Turn entfernt. History: {len(_hist_trimmed)} Nachrichten.")
+                else:
+                    ui.show_info("Keine History zum Rückgängigmachen.")
+                continue
+
+            elif cmd.startswith("/export"):
+                # Feature 2: Export conversation
+                ui.stop_thinking()
+                import datetime as _dt_exp
+                import json as _json_exp
+                import os as _os_exp
+                _parts_exp = cmd.split(maxsplit=1)
+                _fmt = _parts_exp[1].strip() if len(_parts_exp) > 1 else "md"
+                _exp_dir = _os_exp.path.expanduser("~/.sonu")
+                _os_exp.makedirs(_exp_dir, exist_ok=True)
+                _ts = _dt_exp.datetime.now().strftime("%Y%m%d_%H%M%S")
+                if _fmt == "json":
+                    _exp_path = _os_exp.path.join(_exp_dir, f"export_{_ts}.json")
+                    with open(_exp_path, "w", encoding="utf-8") as _ef:
+                        _json_exp.dump(session_turns, _ef, ensure_ascii=False, indent=2)
+                else:
+                    _exp_path = _os_exp.path.join(_exp_dir, f"export_{_ts}.md")
+                    with open(_exp_path, "w", encoding="utf-8") as _ef:
+                        for _t in session_turns:
+                            _ef.write(f"## User\n{_t.get('user','')}\n\n## Gemini\n{_t.get('sonu','')}\n\n---\n\n")
+                ui.show_info(f"Exportiert nach [cyan]{_exp_path}[/cyan]")
+                continue
+
+            elif cmd == "/compact":
+                # Feature 3: Compress history via LLM summarization
+                ui.stop_thinking()
+                if not session_turns:
+                    ui.show_info("Keine History zum Komprimieren.")
+                else:
+                    _summary = client.run_agent_turn(
+                        "Fasse unser bisheriges Gespräch in 3-5 Sätzen zusammen. Antworte NUR mit der Zusammenfassung, kein Vorwort.",
+                        ui
+                    )
+                    client.reset_chat()
+                    session_turns.clear()
+                    session_turns.append({"user": "[komprimiert]", "sonu": _summary or ""})
+                    ui.show_info("History komprimiert. Kontext beibehalten.")
+                continue
+
+            elif cmd.startswith("/pin"):
+                # Feature 4a: Pin a note
+                ui.stop_thinking()
+                import os as _os_pin
+                _pin_parts = cmd.split(maxsplit=1)
+                if len(_pin_parts) < 2:
+                    ui.show_error("Bitte gib eine Notiz an, z.B. `/pin Arbeite auf Deutsch`")
+                else:
+                    _pin_dir = _os_pin.path.expanduser("~/.sonu")
+                    _os_pin.makedirs(_pin_dir, exist_ok=True)
+                    with open(_os_pin.path.join(_pin_dir, "pin.txt"), "w", encoding="utf-8") as _pf:
+                        _pf.write(_pin_parts[1].strip())
+                    ui.show_info(f"Notiz gepinnt: [italic]{_pin_parts[1].strip()}[/italic] Wirkt ab dem nächsten Turn.")
+                continue
+
+            elif cmd == "/unpin":
+                # Feature 4b: Remove pin
+                ui.stop_thinking()
+                import os as _os_unpin
+                _pin_path = _os_unpin.path.expanduser("~/.sonu/pin.txt")
+                if _os_unpin.path.exists(_pin_path):
+                    _os_unpin.remove(_pin_path)
+                    ui.show_info("Notiz entfernt.")
+                else:
+                    ui.show_info("Keine gepinnte Notiz vorhanden.")
+                continue
+
+            elif cmd == "/multiline":
+                # Feature 5: Toggle multiline input
+                ui.stop_thinking()
+                _multiline[0] = not _multiline[0]
+                _state = "AN" if _multiline[0] else "AUS"
+                _hint = " Alt+Enter zum Abschicken." if _multiline[0] else ""
+                ui.show_info(f"Mehrzeiliger Input [bold]{_state}[/bold].{_hint}")
+                continue
+
+            elif cmd.startswith("/search "):
+                # Feature 6: Search chat log
+                ui.stop_thinking()
+                _sq = cmd[len("/search "):].strip()
+                _log_path = storage.get_log_path()
+                try:
+                    with open(_log_path, encoding="utf-8", errors="replace") as _lf:
+                        _log_lines = _lf.readlines()
+                    _hits = [(i+1, l.rstrip()) for i, l in enumerate(_log_lines) if _sq.lower() in l.lower()]
+                    if _hits:
+                        ui.show_info(f"[bold]{len(_hits)}[/bold] Treffer für '[yellow]{_sq}[/yellow]' (max 10):")
+                        for _ln, _ll in _hits[:10]:
+                            ui.console.print(f"  [dim]{_ln:5}[/dim]  {_ll[:120]}")
+                    else:
+                        ui.show_info(f"Keine Treffer für '{_sq}'.")
+                except Exception as _se:
+                    ui.show_error(f"Suche fehlgeschlagen: {_se}")
+                continue
+
+            elif cmd.startswith("/save"):
+                # Feature 7a: Save snapshot
+                ui.stop_thinking()
+                import json as _json_snap
+                import os as _os_snap
+                _snap_parts = cmd.split(maxsplit=1)
+                _snap_dir = _os_snap.path.expanduser("~/.sonu/snapshots")
+                _os_snap.makedirs(_snap_dir, exist_ok=True)
+                if len(_snap_parts) == 1:
+                    _snaps = [f[:-5] for f in _os_snap.listdir(_snap_dir) if f.endswith(".json")]
+                    if _snaps:
+                        ui.show_info("Snapshots: " + ", ".join(f"[cyan]{s}[/cyan]" for s in _snaps))
+                    else:
+                        ui.show_info("Keine Snapshots vorhanden.")
+                else:
+                    _snap_name = _snap_parts[1].strip()
+                    _snap_path = _os_snap.path.join(_snap_dir, f"{_snap_name}.json")
+                    with open(_snap_path, "w", encoding="utf-8") as _sf:
+                        _json_snap.dump(session_turns, _sf, ensure_ascii=False, indent=2)
+                    ui.show_info(f"Snapshot '[cyan]{_snap_name}[/cyan]' gespeichert ({len(session_turns)} Turns).")
+                continue
+
+            elif cmd.startswith("/load"):
+                # Feature 7b: Load snapshot
+                ui.stop_thinking()
+                import json as _json_load
+                import os as _os_load
+                _load_parts = cmd.split(maxsplit=1)
+                if len(_load_parts) == 1:
+                    ui.show_error("Bitte gib einen Namen an, z.B. `/load mein_snapshot`")
+                else:
+                    _load_name = _load_parts[1].strip()
+                    _load_path = _os_load.path.expanduser(f"~/.sonu/snapshots/{_load_name}.json")
+                    if not _os_load.path.exists(_load_path):
+                        ui.show_error(f"Snapshot '{_load_name}' nicht gefunden.")
+                    else:
+                        with open(_load_path, encoding="utf-8") as _lf2:
+                            session_turns[:] = _json_load.load(_lf2)
+                        client.reset_chat()
+                        ui.show_info(f"Snapshot '[cyan]{_load_name}[/cyan]' geladen ({len(session_turns)} Turns). Chat-Context geleert.")
+                continue
+
+            elif cmd.startswith("/set "):
+                # Feature 9: Set runtime params
+                ui.stop_thinking()
+                import tools as _tools_set
+                _set_parts = cmd.split(maxsplit=2)
+                if len(_set_parts) < 3:
+                    ui.show_error("Benutzung: `/set max_output <n>` oder `/set timeout <n>`")
+                else:
+                    _sk, _sv = _set_parts[1].lower(), _set_parts[2]
+                    try:
+                        if _sk == "max_output":
+                            _tools_set._MAX_OUTPUT = int(_sv)
+                            ui.show_info(f"max_output gesetzt auf [bold]{_sv}[/bold] Zeichen.")
+                        elif _sk == "timeout":
+                            _tools_set._DEFAULT_TIMEOUT = int(_sv)
+                            ui.show_info(f"timeout gesetzt auf [bold]{_sv}[/bold] Sekunden.")
+                        else:
+                            ui.show_error(f"Unbekannter Parameter '{_sk}'. Erlaubt: max_output, timeout")
+                    except ValueError:
+                        ui.show_error(f"Ungültiger Wert: '{_sv}'")
+                continue
+
+            elif cmd.startswith("/summarize"):
+                # Feature 10: Summarize last N turns
+                ui.stop_thinking()
+                _sum_parts = cmd.split(maxsplit=1)
+                _sum_n = int(_sum_parts[1].strip()) if len(_sum_parts) > 1 and _sum_parts[1].strip().isdigit() else 5
+                _sum_turns = session_turns[-_sum_n:]
+                if not _sum_turns:
+                    ui.show_info("Keine History zum Zusammenfassen.")
+                else:
+                    _sum_text = "\n".join(f"User: {t['user']}\nGemini: {t['sonu']}" for t in _sum_turns)
+                    _sum_resp = client.run_agent_turn(
+                        f"Fasse folgende {len(_sum_turns)} Gesprächsturns präzise zusammen:\n\n{_sum_text}",
+                        ui
+                    )
+                    if _sum_resp:
+                        ui.display_response(_sum_resp)
+                continue
+
+            elif cmd == "/retry":
+                # Feature 11: Resend last user input
+                ui.stop_thinking()
+                if not session_turns:
+                    ui.show_info("Kein vorheriger Input.")
+                    continue
+                _retry_input = session_turns[-1]["user"]
+                session_turns.pop()
+                ui.start_thinking()
+                try:
+                    _retry_resp = client.run_agent_turn(_retry_input, ui)
+                except QuotaExhaustedException as _qe:
+                    _retry_resp = _try_fallback_providers(_retry_input, ui, _qe)
+                finally:
+                    ui.stop_thinking()
+                if _retry_resp and not client._last_streamed:
+                    ui.display_response(_retry_resp)
+                if _retry_resp:
+                    storage.set_last_response(_retry_resp)
+                    _session_tokens[0] += max(len(_retry_resp) // 4, 1)
+                storage.log_interaction(_retry_input, _retry_resp or "(keine Textantwort)")
+                session_turns.append({"user": _retry_input, "sonu": _retry_resp or ""})
+                continue
+
+            elif cmd.startswith("/diff"):
+                # Feature 12: Show git diff
+                ui.stop_thinking()
+                import subprocess as _sub_diff
+                _diff_parts = cmd.split(maxsplit=1)
+                _diff_path = _diff_parts[1].strip() if len(_diff_parts) > 1 else "."
+                try:
+                    _diff_result = _sub_diff.run(
+                        ["git", "diff", "--", _diff_path],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace"
+                    )
+                    _diff_out = _diff_result.stdout.strip()
+                    if _diff_out:
+                        from rich.syntax import Syntax as _Syntax
+                        ui.console.print(_Syntax(_diff_out, "diff", theme="monokai"))
+                    else:
+                        ui.show_info("Keine Änderungen.")
+                except Exception as _de:
+                    ui.show_error(f"git diff fehlgeschlagen: {_de}")
+                continue
+
+            elif cmd == "/count":
+                # Feature 13: Token estimate
+                ui.stop_thinking()
+                _total_chars = sum(len(t.get("user","")) + len(t.get("sonu","")) for t in session_turns)
+                _est_tokens = _total_chars // 4
+                _est_cost = _est_tokens / 1_000_000 * 0.075
+                ui.show_info(f"~[bold]{_est_tokens:,}[/bold] Input-Tokens in dieser Session ([dim]~${_est_cost:.6f} bei Gemini Flash[/dim])")
+                continue
+
+            elif cmd.startswith("/alias"):
+                # Feature 14: Manage aliases
+                ui.stop_thinking()
+                import json as _json_al
+                import os as _os_al
+                _al_parts = cmd.split(maxsplit=2)
+                if len(_al_parts) == 1:
+                    if _aliases:
+                        ui.show_info("Aliases:\n" + "\n".join(f"  [cyan]{k}[/cyan] → {v}" for k, v in _aliases.items()))
+                    else:
+                        ui.show_info("Keine Aliases definiert.")
+                elif len(_al_parts) == 3:
+                    _aliases[_al_parts[1]] = _al_parts[2]
+                    _os_al.makedirs(_os_al.path.expanduser("~/.sonu"), exist_ok=True)
+                    with open(_aliases_file, "w", encoding="utf-8") as _af2:
+                        _json_al.dump(_aliases, _af2, ensure_ascii=False, indent=2)
+                    ui.show_info(f"Alias '[cyan]{_al_parts[1]}[/cyan]' → '{_al_parts[2]}' gespeichert.")
+                else:
+                    ui.show_error("Benutzung: `/alias` (Liste) oder `/alias <name> <expansion>`")
+                continue
+
+            elif cmd.startswith("/theme"):
+                # Feature 15: Color theme
+                ui.stop_thinking()
+                import os as _os_th
+                _th_parts = cmd.split(maxsplit=1)
+                if len(_th_parts) == 1:
+                    ui.show_info("Verfügbare Themes: [cyan]dark[/cyan], [green]hacker[/green], [blue]light[/blue]")
+                else:
+                    _th_name = _th_parts[1].strip().lower()
+                    if _th_name in _THEMES:
+                        _style_holder[0] = Style.from_dict(_THEMES[_th_name])
+                        _os_th.makedirs(_os_th.path.expanduser("~/.sonu"), exist_ok=True)
+                        with open(_os_th.path.expanduser("~/.sonu/theme.txt"), "w", encoding="utf-8") as _tfw:
+                            _tfw.write(_th_name)
+                        ui.show_info(f"Theme '[bold]{_th_name}[/bold]' aktiviert.")
+                    else:
+                        ui.show_error(f"Unbekanntes Theme '{_th_name}'. Verfügbar: dark, hacker, light")
+                continue
+
+            elif cmd == "/clip":
+                # Feature 17: Insert clipboard as prompt
+                ui.stop_thinking()
+                _clip_content = None
+                try:
+                    import pyperclip as _pyp
+                    _clip_content = _pyp.paste()
+                except Exception:
+                    try:
+                        import subprocess as _sub_clip
+                        _clip_result = _sub_clip.run(
+                            ["powershell", "-command", "Get-Clipboard"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace"
+                        )
+                        _clip_content = _clip_result.stdout.strip()
+                    except Exception as _ce:
+                        ui.show_error(f"Clipboard-Fehler: {_ce}")
+                if _clip_content:
+                    ui.show_info(f"[dim]Clipboard ({len(_clip_content)} Zeichen) wird verarbeitet...[/dim]")
+                    ui.start_thinking()
+                    try:
+                        _clip_resp = client.run_agent_turn(_clip_content.strip(), ui)
+                    except QuotaExhaustedException as _qe:
+                        _clip_resp = _try_fallback_providers(_clip_content.strip(), ui, _qe)
+                    finally:
+                        ui.stop_thinking()
+                    if _clip_resp and not client._last_streamed:
+                        ui.display_response(_clip_resp)
+                    if _clip_resp:
+                        storage.set_last_response(_clip_resp)
+                        _session_tokens[0] += max(len(_clip_resp) // 4, 1)
+                    storage.log_interaction(_clip_content.strip(), _clip_resp or "(keine Textantwort)")
+                    session_turns.append({"user": _clip_content.strip(), "sonu": _clip_resp or ""})
+                else:
+                    ui.show_info("Clipboard ist leer.")
+                continue
+
+            elif cmd.startswith("/history search "):
+                # Feature 19: /history search delegate to /search logic
+                ui.stop_thinking()
+                _hs_query = cmd[len("/history search "):].strip()
+                _log_path_hs = storage.get_log_path()
+                try:
+                    with open(_log_path_hs, encoding="utf-8", errors="replace") as _lf_hs:
+                        _hs_lines = _lf_hs.readlines()
+                    _hs_hits = [(i+1, l.rstrip()) for i, l in enumerate(_hs_lines) if _hs_query.lower() in l.lower()]
+                    if _hs_hits:
+                        ui.show_info(f"[bold]{len(_hs_hits)}[/bold] Treffer für '[yellow]{_hs_query}[/yellow]' (max 10):")
+                        for _ln, _ll in _hs_hits[:10]:
+                            ui.console.print(f"  [dim]{_ln:5}[/dim]  {_ll[:120]}")
+                    else:
+                        ui.show_info(f"Keine Treffer für '{_hs_query}'.")
+                except Exception as _hse:
+                    ui.show_error(f"Suche fehlgeschlagen: {_hse}")
+                continue
+
+            elif cmd.startswith("/calc "):
+                ui.stop_thinking()
+                _expr = cmd[6:].strip()
+                try:
+                    import math as _math
+                    _result = eval(_expr, {"__builtins__": {}}, {k: getattr(_math, k) for k in dir(_math) if not k.startswith('_')})
+                    ui.show_info(f"[bold cyan]{_expr}[/bold cyan] = [bold green]{_result}[/bold green]")
+                except Exception as _ce:
+                    ui.show_error(f"Berechnung fehlgeschlagen: {_ce}")
+                continue
+
+            elif cmd == "/time":
+                ui.stop_thinking()
+                import datetime as _dt_time
+                ui.show_info(f"[bold]{_dt_time.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}[/bold]")
+                continue
+
+            elif cmd == "/reload":
+                ui.stop_thinking()
+                import os as _os_rl
+                from dotenv import load_dotenv as _ldotenv
+                _ldotenv(_os_rl.path.join(_os_rl.path.dirname(_os_rl.path.abspath(__file__)), ".env"), override=True)
+                ui.show_info(".env [bold green]neu geladen[/bold green].")
+                continue
+
+            elif cmd == "/gc":
+                ui.stop_thinking()
+                _prev = len(client._response_cache)
+                client._response_cache.clear()
+                client._cache_order.clear()
+                ui.show_info(f"Response-Cache geleert. ([dim]{_prev} Einträge entfernt[/dim])")
+                continue
+
+            elif cmd == "/cache":
+                ui.stop_thinking()
+                _cn = len(client._response_cache)
+                _sc = len(getattr(__import__('tools'), '_shell_cache', {}))
+                ui.show_info(
+                    f"Response-Cache: [bold]{_cn}[/bold]/{client._cache_max} Einträge\n"
+                    f"Shell-Cache: [bold]{_sc}[/bold] Einträge (TTL 30s)"
+                )
+                continue
+
+            elif cmd == "/pwd":
+                ui.stop_thinking()
+                import os as _os_pwd
+                ui.show_info(f"[cyan]{_os_pwd.getcwd()}[/cyan]")
+                continue
+
+            elif cmd.startswith("/cd "):
+                ui.stop_thinking()
+                import os as _os_cd
+                _cd_path = cmd[4:].strip()
+                try:
+                    _os_cd.chdir(_cd_path)
+                    ui.show_info(f"[cyan]{_os_cd.getcwd()}[/cyan]")
+                except Exception as _cde:
+                    ui.show_error(f"cd fehlgeschlagen: {_cde}")
+                continue
+
+            elif cmd.startswith("/ls"):
+                ui.stop_thinking()
+                import os as _os_ls
+                _ls_parts = cmd.split(maxsplit=1)
+                _ls_dir = _ls_parts[1].strip() if len(_ls_parts) > 1 else _os_ls.getcwd()
+                try:
+                    _ls_entries = sorted(_os_ls.listdir(_ls_dir))
+                    _ls_dirs = [e for e in _ls_entries if _os_ls.path.isdir(_os_ls.path.join(_ls_dir, e))]
+                    _ls_files = [e for e in _ls_entries if not _os_ls.path.isdir(_os_ls.path.join(_ls_dir, e))]
+                    for d in _ls_dirs:
+                        ui.console.print(f"  [bold blue]{d}/[/bold blue]")
+                    for f in _ls_files:
+                        ui.console.print(f"  {f}")
+                except Exception as _lse:
+                    ui.show_error(f"ls fehlgeschlagen: {_lse}")
+                continue
+
+            elif cmd.startswith("/run "):
+                ui.stop_thinking()
+                import subprocess as _sub_run
+                _run_cmd = cmd[5:].strip()
+                try:
+                    _run_result = _sub_run.run(
+                        _run_cmd, shell=True, capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=60
+                    )
+                    _run_out = (_run_result.stdout + _run_result.stderr).strip()
+                    ui.console.print(_run_out if _run_out else "[dim](kein Output)[/dim]")
+                except Exception as _re:
+                    ui.show_error(f"run fehlgeschlagen: {_re}")
+                continue
+
+            elif cmd.startswith("/open "):
+                ui.stop_thinking()
+                import subprocess as _sub_open, os as _os_open
+                _open_path = cmd[6:].strip()
+                try:
+                    if _os_open.path.exists(_open_path):
+                        _sub_open.Popen(["code", _open_path])
+                        ui.show_info(f"Geöffnet: [cyan]{_open_path}[/cyan]")
+                    else:
+                        ui.show_error(f"Datei nicht gefunden: {_open_path}")
+                except Exception as _oe:
+                    ui.show_error(f"Öffnen fehlgeschlagen: {_oe}")
+                continue
+
+            elif cmd.startswith("/temp"):
+                ui.stop_thinking()
+                _temp_parts = cmd.split(maxsplit=1)
+                if len(_temp_parts) == 1:
+                    _cur_temp = getattr(client, "_temperature", 0.7)
+                    ui.show_info(f"Aktuelle Temperatur: [bold]{_cur_temp}[/bold]")
+                else:
+                    try:
+                        _new_temp = float(_temp_parts[1].strip())
+                        if not 0.0 <= _new_temp <= 2.0:
+                            raise ValueError("Bereich: 0.0–2.0")
+                        client._temperature = _new_temp
+                        ui.show_info(f"Temperatur gesetzt auf [bold]{_new_temp}[/bold]")
+                    except ValueError as _te:
+                        ui.show_error(f"Ungültiger Wert: {_te}")
+                continue
+
+            elif cmd == "/sys":
+                ui.stop_thinking()
+                _sys_instr = client._build_system_instruction() if hasattr(client, "_build_system_instruction") else ""
+                if _sys_instr:
+                    from rich.syntax import Syntax as _SynSys
+                    ui.console.print(_SynSys(_sys_instr[:2000], "markdown", theme="monokai"))
+                else:
+                    ui.show_info("Kein System-Prompt aktiv.")
+                continue
+
+            elif cmd.startswith("/inject "):
+                ui.stop_thinking()
+                _inj_text = cmd[8:].strip()
+                _inj_prev = getattr(client, "_injected_context", "")
+                client._injected_context = (_inj_prev + "\n" + _inj_text).strip() if _inj_prev else _inj_text
+                client._config_cache = None
+                ui.show_info(f"[green]Injiziert[/green]: {_inj_text[:80]}")
+                continue
+
+            elif cmd == "/forget":
+                ui.stop_thinking()
+                import os as _os_forget
+                _pin_p = _os_forget.path.expanduser("~/.sonu/pin.txt")
+                if _os_forget.path.exists(_pin_p):
+                    _os_forget.remove(_pin_p)
+                client._injected_context = ""
+                client._config_cache = None
+                ui.show_info("Pin + injizierter Kontext entfernt.")
+                continue
+
+            elif cmd.startswith("/tag "):
+                ui.stop_thinking()
+                import os as _os_tag, datetime as _dt_tag
+                _tag_label = cmd[5:].strip()
+                _tag_dir = _os_tag.path.expanduser("~/.sonu")
+                _os_tag.makedirs(_tag_dir, exist_ok=True)
+                _tags_file = _os_tag.path.join(_tag_dir, "tags.json")
+                import json as _json_tag
+                try:
+                    with open(_tags_file, encoding="utf-8") as _tf2:
+                        _tags = _json_tag.load(_tf2)
+                except Exception:
+                    _tags = []
+                _tags.append({"label": _tag_label, "ts": _dt_tag.datetime.now().isoformat(), "turns": len(session_turns)})
+                with open(_tags_file, "w", encoding="utf-8") as _tf3:
+                    _json_tag.dump(_tags, _tf3, ensure_ascii=False, indent=2)
+                ui.show_info(f"Session getaggt als '[cyan]{_tag_label}[/cyan]'")
+                continue
+
+            elif cmd.startswith("/note "):
+                ui.stop_thinking()
+                import os as _os_note, datetime as _dt_note
+                _note_text = cmd[6:].strip()
+                _sonu_md = _os_note.path.expanduser("~/.sonu/SONU.md")
+                _ts_note = _dt_note.datetime.now().strftime("%Y-%m-%d %H:%M")
+                try:
+                    with open(_sonu_md, "a", encoding="utf-8") as _nf:
+                        _nf.write(f"\n- [{_ts_note}] {_note_text}")
+                    ui.show_info(f"Notiz gespeichert in [cyan]~/.sonu/SONU.md[/cyan]")
+                except Exception as _ne:
+                    ui.show_error(f"Notiz-Fehler: {_ne}")
+                continue
+
+            elif cmd == "/stats":
+                ui.stop_thinking()
+                import time as _time_stats
+                _turns = len(session_turns)
+                _chars_in = sum(len(t.get("user","")) for t in session_turns)
+                _chars_out = sum(len(t.get("sonu","")) for t in session_turns)
+                _tok_est = (_chars_in + _chars_out) // 4
+                ui.show_info(
+                    f"Session-Statistik:\n"
+                    f"  Turns: [bold]{_turns}[/bold]\n"
+                    f"  User-Zeichen: [bold]{_chars_in:,}[/bold]\n"
+                    f"  Gemini-Zeichen: [bold]{_chars_out:,}[/bold]\n"
+                    f"  ~Tokens gesamt: [bold]{_tok_est:,}[/bold]\n"
+                    f"  Tool-Calls: [bold]{getattr(client, '_tool_call_count', 0)}[/bold]"
+                )
+                continue
+
+            elif cmd == "/raw":
+                ui.stop_thinking()
+                _raw_mode = not getattr(ui, "_raw_mode", False)
+                ui._raw_mode = _raw_mode
+                ui.show_info(f"Raw-Output [bold]{'AN' if _raw_mode else 'AUS'}[/bold]")
+                continue
+
+            elif cmd.startswith("/width "):
+                ui.stop_thinking()
+                try:
+                    _w = int(cmd.split(maxsplit=1)[1].strip())
+                    ui.console.width = _w
+                    ui.show_info(f"Console-Breite: [bold]{_w}[/bold]")
+                except Exception as _we:
+                    ui.show_error(f"Fehler: {_we}")
+                continue
+
+            elif cmd.startswith("/pipe "):
+                ui.stop_thinking()
+                import subprocess as _sub_pipe
+                _pipe_cmd = cmd[6:].strip()
+                _last_r = storage.get_last_response()
+                if not _last_r:
+                    ui.show_info("Kein letzter Response vorhanden.")
+                else:
+                    try:
+                        _pr = _sub_pipe.run(
+                            _pipe_cmd, shell=True, input=_last_r,
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60
+                        )
+                        _p_out = (_pr.stdout + _pr.stderr).strip()
+                        ui.console.print(_p_out if _p_out else "[dim](kein Output)[/dim]")
+                    except Exception as _pe:
+                        ui.show_error(f"pipe fehlgeschlagen: {_pe}")
+                continue
+
+            elif cmd.startswith("/template "):
+                ui.stop_thinking()
+                import json as _json_tpl, os as _os_tpl
+                _tpl_parts = cmd.split(maxsplit=2)
+                _tpl_dir = _os_tpl.path.expanduser("~/.sonu/templates")
+                _os_tpl.makedirs(_tpl_dir, exist_ok=True)
+                if len(_tpl_parts) >= 3:
+                    _tpl_name, _tpl_body = _tpl_parts[1], _tpl_parts[2]
+                    with open(_os_tpl.path.join(_tpl_dir, f"{_tpl_name}.txt"), "w", encoding="utf-8") as _tf4:
+                        _tf4.write(_tpl_body)
+                    ui.show_info(f"Template '[cyan]{_tpl_name}[/cyan]' gespeichert.")
+                elif len(_tpl_parts) == 2:
+                    _tpl_file = _os_tpl.path.join(_tpl_dir, f"{_tpl_parts[1]}.txt")
+                    if _os_tpl.path.exists(_tpl_file):
+                        with open(_tpl_file, encoding="utf-8") as _tf5:
+                            _tpl_content = _tf5.read().strip()
+                        ui.show_info(f"Template '[cyan]{_tpl_parts[1]}[/cyan]':\n{_tpl_content}")
+                    else:
+                        ui.show_error(f"Template '{_tpl_parts[1]}' nicht gefunden.")
+                else:
+                    ui.show_error("Benutzung: /template <name> <text>  oder  /template <name> (anzeigen)")
+                continue
+
+            elif cmd == "/templates":
+                ui.stop_thinking()
+                import os as _os_tpls
+                _tpls_dir = _os_tpls.path.expanduser("~/.sonu/templates")
+                try:
+                    _tpl_names = [f[:-4] for f in _os_tpls.listdir(_tpls_dir) if f.endswith(".txt")]
+                    if _tpl_names:
+                        ui.show_info("Templates: " + ", ".join(f"[cyan]{n}[/cyan]" for n in sorted(_tpl_names)))
+                    else:
+                        ui.show_info("Keine Templates vorhanden. Erstelle mit: /template <name> <text>")
+                except Exception:
+                    ui.show_info("Keine Templates vorhanden.")
+                continue
+
+            elif cmd.startswith("/ask "):
+                ui.stop_thinking()
+                import os as _os_ask
+                _ask_parts = cmd.split(maxsplit=2)
+                _ask_file = _ask_parts[1].strip()
+                _ask_q = _ask_parts[2].strip() if len(_ask_parts) > 2 else "Erkläre diese Datei."
+                if not _os_ask.path.exists(_ask_file):
+                    ui.show_error(f"Datei nicht gefunden: {_ask_file}")
+                else:
+                    try:
+                        with open(_ask_file, encoding="utf-8", errors="replace") as _af3:
+                            _ask_content = _af3.read(8000)
+                        _ask_prompt = f"Datei: {_ask_file}\n\n```\n{_ask_content}\n```\n\n{_ask_q}"
+                        ui.start_thinking()
+                        try:
+                            _ask_resp = client.run_agent_turn(_ask_prompt, ui)
+                        except QuotaExhaustedException as _qe2:
+                            _ask_resp = _try_fallback_providers(_ask_prompt, ui, _qe2)
+                        finally:
+                            ui.stop_thinking()
+                        if _ask_resp and not client._last_streamed:
+                            ui.display_response(_ask_resp)
+                        if _ask_resp:
+                            storage.set_last_response(_ask_resp)
+                            _session_tokens[0] += max(len(_ask_resp) // 4, 1)
+                        storage.log_interaction(_ask_prompt[:200], _ask_resp or "")
+                        session_turns.append({"user": _ask_prompt[:200], "sonu": _ask_resp or ""})
+                    except Exception as _aske:
+                        ui.show_error(f"ask fehlgeschlagen: {_aske}")
+                continue
+
+            elif cmd == "/word":
+                ui.stop_thinking()
+                _last_wr = storage.get_last_response()
+                if _last_wr:
+                    _wc = len(_last_wr.split())
+                    _cc = len(_last_wr)
+                    ui.show_info(f"Letzte Antwort: [bold]{_wc}[/bold] Wörter, [bold]{_cc}[/bold] Zeichen")
+                else:
+                    ui.show_info("Kein letzter Response vorhanden.")
+                continue
+
+            elif cmd.startswith("/tee "):
+                ui.stop_thinking()
+                import os as _os_tee
+                _tee_file = cmd[5:].strip()
+                if getattr(ui, "_tee_file", None) == _tee_file:
+                    ui._tee_file = None
+                    ui.show_info("Tee-Output [bold red]gestoppt[/bold red].")
+                else:
+                    ui._tee_file = _tee_file
+                    ui.show_info(f"Output wird gespiegelt nach [cyan]{_tee_file}[/cyan] (nochmal ausführen zum Stoppen)")
+                continue
+
+            elif cmd == "/quiet":
+                ui.stop_thinking()
+                _quiet = not getattr(ui, "_quiet_mode", False)
+                ui._quiet_mode = _quiet
+                ui.show_info(f"Ruhiger Modus (Tool-Panels verborgen) [bold]{'AN' if _quiet else 'AUS'}[/bold]")
+                continue
+
+            elif cmd == "/env":
+                ui.stop_thinking()
+                import os as _os_env
+                _safe_keys = [k for k in _os_env.environ if not any(x in k.upper() for x in ("KEY", "SECRET", "TOKEN", "PASS", "API"))]
+                _safe_keys.sort()
+                if _safe_keys:
+                    print("\nUmgebungsvariablen (ohne Secrets):")
+                    for k in _safe_keys[:30]:
+                        print(f"  [dim]{k}[/dim]={_os_env.environ[k][:80]}")
+                    if len(_safe_keys) > 30:
+                        print(f"  ... +{len(_safe_keys)-30} weitere")
+                    print()
+                else:
+                    ui.show_info("Keine ungefährlichen Env-Variablen gefunden.")
+                continue
+
             elif cmd.startswith("/"):
                 ui.stop_thinking()
                 suggestions = suggest_command(cmd)
@@ -1236,6 +2107,15 @@ def main():
                     ui.show_error("Unbekannter Befehl. Nutze [yellow]/help[/yellow] für die Befehlsübersicht.")
                 continue
 
+            # Dedup: skip if identical to last sent query
+            if session_turns and session_turns[-1].get("user") == cmd:
+                last_r = storage.get_last_response()
+                if last_r:
+                    ui.stop_thinking()
+                    ui.show_info("[dim]Gleiche Anfrage wie zuletzt — Cache-Antwort:[/dim]")
+                    ui.display_response(last_r)
+                    continue
+
             # Agentischer Turn
             ui.start_thinking()
             try:
@@ -1246,7 +2126,8 @@ def main():
                 ui.stop_thinking()
 
             # Finale Antwort als Markdown rendern (mit VSCode file:line links).
-            if response:
+            # client._last_streamed is True when run_agent_turn already displayed via streaming.
+            if response and not client._last_streamed:
                 try:
                     import os as _os2
                     from vscode_bridge.linker import linkify_response as _linkify
@@ -1254,6 +2135,9 @@ def main():
                 except Exception:
                     pass
                 ui.display_response(response)
+            if response:
+                storage.set_last_response(response)
+                _session_tokens[0] += max(len(response) // 4, 1)
 
             # Fire on_response hooks
             try:
@@ -1284,3 +2168,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+

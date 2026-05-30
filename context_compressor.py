@@ -1,6 +1,27 @@
 import json
+import re
 import tiktoken
 from google.genai import types
+import jit_context
+
+def transform_code_blocks_to_ast(text: str) -> str:
+    """
+    Sucht nach Python Code-Blöcken im Markdown-Format (```python ... ```)
+    und ersetzt sie durch ihr kompaktes AST-Skelett zur massiven Token-Ersparnis.
+    """
+    if not text:
+        return text
+    
+    def replacer(match):
+        code = match.group(1).strip()
+        ast_skeleton = jit_context.generate_skeleton_from_source(code)
+        if ast_skeleton and not ast_skeleton.startswith("# Error"):
+            return f"```python\n# [AST transformed code block to save tokens]\n{ast_skeleton}\n```"
+        return match.group(0)
+        
+    pattern = re.compile(r"```python\n(.*?)\n```", re.DOTALL)
+    return pattern.sub(replacer, text)
+
 
 def count_tokens(text: str, model_name: str = "gpt-3.5-turbo") -> int:
     """Schätzt die Tokenzahl eines Textes. Nutzt standardmäßig cl100k_base."""
@@ -74,6 +95,7 @@ def summarize_messages_openai(messages: list, agent) -> str:
     for m in messages:
         role = m.get("role", "unknown")
         content = m.get("content") or ""
+        content = transform_code_blocks_to_ast(content)
         if role == "assistant" and m.get("tool_calls"):
             content += " [Tool Calls getätigt]"
         text_to_summarize.append(f"{role.upper()}: {content}")
@@ -158,7 +180,7 @@ def summarize_messages_gemini(history: list, client, model_name: str) -> str:
         role = content.role
         text_parts = []
         for p in content.parts:
-            if p.text: text_parts.append(p.text)
+            if p.text: text_parts.append(transform_code_blocks_to_ast(p.text))
             elif p.function_call: text_parts.append(f"[Tool Call: {p.function_call.name}]")
         text_to_summarize.append(f"{role.upper()}: {' '.join(text_parts)}")
         

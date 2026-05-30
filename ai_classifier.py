@@ -8,8 +8,12 @@ CLASSIFIER_MODEL = "gemini-2.0-flash-lite"
 MAX_CLASSIFIER_LATENCY_MS = 800
 HISTORY_TURNS = 4
 
-# Complexity Score Schwellwert: >= 50 → starkes Modell, < 50 → lite
-COMPLEXITY_THRESHOLD = 50
+# Complexity Score Schwellwert: >= 50 (oder 75 bei Quota-Saver) → starkes Modell, < 50 → lite
+def get_complexity_threshold() -> int:
+    import os
+    return 75 if os.getenv("QUOTA_SAVER", "true").lower() == "true" else 50
+
+COMPLEXITY_THRESHOLD = get_complexity_threshold()
 
 # Regelbasierte Klassifizierung — kein extra API-Call nötig
 _HEAVY_KEYWORDS = (
@@ -84,7 +88,7 @@ class AIClassifierRouter:
         available_models[-1] = schwächstes/günstigstes (z.B. gemini-2.0-flash-lite)
         """
         if not available_models:
-            return "gemini-2.5-flash", 4096
+            return "gemini-3.5-flash", 4096
 
         # Regelbasierte Klassifizierung — kein extra API-Call, keine Latenz
         score, reasoning = self._rule_score(user_input)
@@ -92,7 +96,7 @@ class AIClassifierRouter:
         lite = available_models[-1] if len(available_models) > 1 else available_models[0]
         strong = available_models[0]
 
-        if score >= COMPLEXITY_THRESHOLD:
+        if score >= get_complexity_threshold():
             model = strong
             budget = 8192 if score >= 80 else 4096
         else:
