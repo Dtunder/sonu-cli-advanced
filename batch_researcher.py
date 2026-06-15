@@ -80,37 +80,60 @@ class BatchResearcher:
             response = None
             status = "Erfolgreich"
             
-            try:
-                # Nutzt Sonu's Key-Rotation und Multi-Provider-Fallbacks
-                response = self.client.run_agent_turn(
-                    f"Führe eine tiefgehende wissenschaftliche Recherche zu folgendem Thema durch. "
-                    f"Erstelle einen C1/C2-Bericht mit Formeln, mechatronischer Logik und Quellcode-Beispielen:\n\n{query}",
-                    self.ui
-                )
-            except Exception as e:
-                status = "Fehlgeschlagen"
-                response = f"Fehler bei der Recherche: {e}"
-                self.ui.show_error(f"Recherche fehlgeschlagen für {topic}: {e}")
-
-            elapsed = time.time() - start_time
-            
-            # Speicher Einzelergebnis
             filename = f"problem_{p_id}_{topic.lower().replace(' ', '_')}.md"
-            # Bereinige Filename von ungültigen Zeichen
             filename = "".join(c for c in filename if c.isalnum() or c in ("_", ".", "-"))
             file_path = os.path.join(self.output_dir, filename)
             
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(f"# Recherchebericht: {topic}\n")
-                f.write(f"**ID:** {p_id} | **Status:** {status} | **Dauer:** {elapsed:.2f}s\n\n")
-                f.write(f"## Anfrage\n>{query}\n\n")
-                f.write(f"## Ergebnis\n\n{response}\n")
+            skip = False
+            if os.path.exists(file_path):
+                try:
+                    with open(file_path, "r", encoding="utf-8") as rf:
+                        first_lines = [rf.readline(), rf.readline()]
+                    if len(first_lines) > 1 and "Erfolgreich" in first_lines[1]:
+                        self.ui.show_info(f"  [bold green]Bereits erfolgreich recherchiert. Überspringe API-Call.[/bold green]")
+                        skip = True
+                except Exception:
+                    pass
+            
+            if not skip:
+                try:
+                    # Reset chat to start with a fresh context for each independent problem
+                    self.client.reset_chat()
+                    # Nutzt Sonu's Key-Rotation und Multi-Provider-Fallbacks
+                    response = self.client.run_agent_turn(
+                        f"Führe eine tiefgehende wissenschaftliche Recherche zu folgendem Thema durch. "
+                        f"Erstelle einen C1/C2-Bericht mit Formeln, mechatronischer Logik und Quellcode-Beispielen:\n\n{query}",
+                        self.ui,
+                        final_prompt="Recherche beendet. Bitte erstelle jetzt den vollständigen, detaillierten wissenschaftlichen C1/C2-Bericht gemäß der ursprünglichen Anfrage. Verwende alle gesammelten Daten, Formeln, mechatronische Analogien und Code-Beispiele."
+                    )
+                    # Check if the response is actually valid or just an incomplete stub / error message
+                    if not response or response.strip().startswith("[Unvollstaendig") or len(response.strip()) < 1000:
+                        status = "Fehlgeschlagen"
+                    else:
+                        status = "Erfolgreich"
+                except Exception as e:
+                    status = "Fehlgeschlagen"
+                    response = f"Fehler bei der Recherche: {e}"
+                    self.ui.show_error(f"Recherche fehlgeschlagen für {topic}: {e}")
+
+                elapsed = time.time() - start_time
+                
+                # Speicher Einzelergebnis
+                with open(file_path, "w", encoding="utf-8") as f:
+                    f.write(f"# Recherchebericht: {topic}\n")
+                    f.write(f"**ID:** {p_id} | **Status:** {status} | **Dauer:** {elapsed:.2f}s\n\n")
+                    f.write(f"## Anfrage\n>{query}\n\n")
+                    f.write(f"## Ergebnis\n\n{response}\n")
+                
+                self.ui.show_info(f"[bold green]✓ Fertig in {elapsed:.2f}s! Bericht gespeichert unter: {filename}[/bold green]")
+            else:
+                # Da übersprungen, bleibt status = "Erfolgreich"
+                pass
 
             # Eintrag in den Gesamtbericht
             with open(gesamt_bericht_path, "a", encoding="utf-8") as f:
                 f.write(f"| {p_id} | {topic} | {status} | [{filename}](file:///{file_path.replace(os.sep, '/')}) |\n")
 
-            self.ui.show_info(f"[bold green]✓ Fertig in {elapsed:.2f}s! Bericht gespeichert unter: {filename}[/bold green]")
             time.sleep(2)  # Kurze Pause zur Dämpfung der API-Last
 
         self.ui.show_info(f"\n[bold green]🎉 Batch-Recherche abgeschlossen! Gesamtbericht erstellt unter: GESAMT_BERICHT.md[/bold green]")

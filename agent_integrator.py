@@ -87,6 +87,19 @@ def post_llm_call(user_input: str, response: str):
         return
     if not response or not response.strip():
         return
+    
+    # Verhindere das Cachen von unvollständigen, fehlgeschlagenen oder zu kurzen Berichten
+    resp_stripped = response.strip()
+    resp_lower = resp_stripped.lower()
+    if (resp_stripped.startswith("[Unvollstaendig") or 
+        resp_stripped.startswith("[Abgelehnt") or 
+        "fehler bei der recherche" in resp_lower or
+        "winerror" in resp_lower or
+        "socket" in resp_lower or
+        len(resp_stripped) < 30):
+        logger.debug("[Integrator] Response nicht gecacht (ungültig oder zu kurz).")
+        return
+
     try:
         _get_cache().set(user_input, response)
         logger.debug("[Integrator] Response gecacht (%d chars).", len(response))

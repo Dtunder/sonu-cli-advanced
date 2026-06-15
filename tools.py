@@ -258,13 +258,80 @@ def web_fetch(url: str) -> str:
     except Exception as e: return f"FEHLER beim Web-Fetch: {e}"
 
 def google_search(query: str) -> str:
-    """Sucht im Web via DuckDuckGo (Gemini CLI Ersatz)."""
+    """Sucht im Web via DuckDuckGo (Gemini CLI Ersatz) mit robustem Wikipedia Fallback."""
     from duckduckgo_search import DDGS
+    results = []
     try:
         with DDGS() as ddgs:
             results = [f"{r['title']}: {r['body']} ({r['href']})" for r in ddgs.text(query, max_results=5)]
-        return "\n\n".join(results) if results else "Keine Ergebnisse."
-    except Exception as e: return f"FEHLER bei Suche: {e}"
+        
+        # Filtere offensichtliche Captcha/Blocker-Ergebnisse von DuckDuckGo aus
+        valid_results = []
+        for r in results:
+            # We check for specific automated traffic block phrases rather than just "bot"
+            if "Microsoft Support" not in r and "automated traffic" not in r.lower() and "unusual traffic" not in r.lower() and "captcha" not in r.lower():
+                valid_results.append(r)
+        
+        if valid_results:
+            return "\n\n".join(valid_results)
+    except Exception:
+        pass
+
+    # Fallback auf Wikipedia
+    try:
+        import requests
+        import re
+        headers = {"User-Agent": "AstroResearch/2.0 (https://github.com/Dtunder; thunderdonnrr@gmail.com)"}
+        
+        # Bereinige die Query für Wikipedia (entferne komplexe Operatoren)
+        clean_query = re.sub(r'\b(AND|OR|NOT)\b', '', query, flags=re.IGNORECASE)
+        clean_query = re.sub(r'["\']', '', clean_query)
+        clean_query = ' '.join(clean_query.split())
+        
+        # 1. Suche in englischer Wikipedia
+        url = "https://en.wikipedia.org/w/api.php"
+        params = {
+            "action": "query",
+            "list": "search",
+            "srsearch": clean_query,
+            "format": "json",
+            "srlimit": 5
+        }
+        r = requests.get(url, params=params, headers=headers, timeout=8)
+        wiki_items = []
+        if r.status_code == 200:
+            data = r.json()
+            search_results = data.get("query", {}).get("search", [])
+            for item in search_results:
+                title = item.get("title")
+                snippet = item.get("snippet")
+                clean_snippet = re.sub(r'<[^>]+>', '', snippet)
+                page_id = item.get("pageid")
+                href = f"https://en.wikipedia.org/?curid={page_id}"
+                wiki_items.append(f"{title}: {clean_snippet} ({href})")
+        
+        # 2. Suche in deutscher Wikipedia falls englische Ergebnisse spärlich sind
+        if len(wiki_items) < 3:
+            url_de = "https://de.wikipedia.org/w/api.php"
+            r_de = requests.get(url_de, params=params, headers=headers, timeout=8)
+            if r_de.status_code == 200:
+                data_de = r_de.json()
+                search_results_de = data_de.get("query", {}).get("search", [])
+                for item in search_results_de:
+                    title = item.get("title")
+                    snippet = item.get("snippet")
+                    clean_snippet = re.sub(r'<[^>]+>', '', snippet)
+                    page_id = item.get("pageid")
+                    href = f"https://de.wikipedia.org/?curid={page_id}"
+                    wiki_items.append(f"{title} (DE): {clean_snippet} ({href})")
+                    
+        if wiki_items:
+            return "[Wikipedia Fallback-Ergebnisse]\n\n" + "\n\n".join(wiki_items)
+            
+    except Exception as e:
+        return f"FEHLER bei Suche und Wikipedia-Fallback: {e}"
+        
+    return "Keine Ergebnisse."
 
 # --- ORCHESTRIERUNG ---
 
@@ -1141,7 +1208,10 @@ def dispatch(name, args):
                 clean[k] = v.lower() == "true"
             else:
                 clean[k] = v
-        return _REG[name]["f"](**clean)
+        result = _REG[name]["f"](**clean)
+        # Zentrale Kappung: jedes Tool-Ergebnis deckeln (idempotent zu per-Tool _truncate),
+        # damit auch nicht-truncatende Tools die History nicht aufblaehen.
+        return _truncate(result) if isinstance(result, str) else result
     except Exception as e: return f"FEHLER: {e}"
 
 def get_openai_tools():
