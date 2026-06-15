@@ -6,11 +6,19 @@ einziger Unterschied: Key-Rotation über Pool statt single key.
 
 import os
 import re
+import socket
+
+# Verhindert unendliche Socket-Hangs bei Netzwerk-Problemen
+socket.setdefaulttimeout(120.0)
+
 import time
 import json
+import hashlib
 import datetime
 
 from dotenv import load_dotenv
+
+from cooldown_store import CooldownStore, load_keys_for_pool
 
 
 def _seconds_until_pt_midnight() -> float:
@@ -37,6 +45,10 @@ def _parse_retry_delay(err_str: str) -> float | None:
     m2 = re.search(r"retry after\s+(\d+)\s*s", err_str, re.IGNORECASE)
     if m2:
         return float(m2.group(1))
+    # Alternativer Parse: "please retry in N seconds" or "retry in Ns"
+    m3 = re.search(r"retry in\s+(\d+(?:\.\d+)?)\s*s", err_str, re.IGNORECASE)
+    if m3:
+        return float(m3.group(1))
     return None
 
 
@@ -73,7 +85,7 @@ types = _LazyTypes()
 # ---------------------------------------------------------------------------
 
 _RETRYABLE_STATUS = {429, 499, 500, 502, 503, 504}
-_DAILY_QUOTA_PHRASES = ("daily", "per day", "day quota", "exceeded your", "resource_exhausted")
+_DAILY_QUOTA_PHRASES = ("daily", "per day", "perday", "per_day", "day quota")
 _AUTH_PHRASES = ("403", "forbidden", "unauthorized", "invalid api key", "api_key_invalid")
 _RATE_PHRASES = ("429", "quota", "rate limit", "resource exhausted", "rateerror")
 
@@ -95,7 +107,29 @@ def _is_rate_error(err: str) -> bool:
 
 def _is_server_error(err: str) -> bool:
     e = err.lower()
-    return any(c in e for c in ("500", "502", "503", "504", "internal server"))
+    return any(c in e for c in ("500", "502", "503", "504", "internal server", "timeout", "timed out", "connection"))
+
+
+def _classify_error(err: str) -> str:
+    """Einzige Quelle der Wahrheit fuer die Fehler-Art. Precedence == Live-_send-Loop:
+    auth > daily-quota > rate > server(5xx/timeout/connection) > unknown.
+    Timeout/Connection sind KEIN Rate-Limit: ein WLAN-Haenger darf einen gesunden
+    Key nicht 60s lahmlegen -> als 'server' mit Backoff behandeln, nicht 'rate'."""
+    if _is_auth_error(err):
+        return "auth"
+    if _is_daily_quota(err):
+        return "daily"
+    if _is_rate_error(err):
+        return "rate"
+    if _is_server_error(err):
+        return "server"
+    return "unknown"
+
+
+class _StreamChunk:
+    """Modul-Level (statt pro _text_as_stream-Call neu definiert)."""
+    __slots__ = ("text",)
+    def __init__(self, t): self.text = t
 
 
 # ---------------------------------------------------------------------------
@@ -115,10 +149,9 @@ class KeyPool:
     def __init__(self, keys: list[str], state_file: str):
         self.keys = keys
         self._state_file = state_file
-        # {key_index: {"until": float, "kind": str}}
-        self._cooldown: dict[int, dict] = {}
+        # SSOT: fingerprint-gekeyter, prozess-sicherer Cooldown-Store.
+        self._store = CooldownStore(state_file, keys)
         self._active = 0
-        self._load()
 
     # -- Public API --
 
@@ -135,22 +168,17 @@ class KeyPool:
 
     def mark_rate_limited(self, idx: int, retry_delay: float | None = None):
         duration = retry_delay if (retry_delay and retry_delay > 0) else self.RATE_COOLDOWN
-        self._set_cooldown(idx, "rate", duration)
+        self._store.mark_key(idx, "rate", duration)
 
     def mark_daily_exhausted(self, idx: int):
         # Cooldown exakt bis Gemini-Quota-Reset (PT-Mitternacht), nicht fix 1h
-        self._set_cooldown(idx, "daily", _seconds_until_pt_midnight())
+        self._store.mark_key(idx, "daily", _seconds_until_pt_midnight())
 
     def mark_auth_failed(self, idx: int):
-        self._set_cooldown(idx, "auth", self.AUTH_COOLDOWN)
+        self._store.mark_key(idx, "auth", self.AUTH_COOLDOWN)
 
     def is_available(self, idx: int) -> bool:
-        entry = self._cooldown.get(idx)
-        if not entry:
-            return True
-        if entry["kind"] == "auth":
-            return False
-        return time.time() > entry["until"]
+        return self._store.is_key_available(idx)
 
     def rotate(self) -> bool:
         """Wechselt zum naechsten verfuegbaren Key. Gibt False zurueck wenn alle erschoepft."""
@@ -160,24 +188,47 @@ class KeyPool:
                 return True
         return False
 
+    def pick_first_available(self) -> bool:
+        """Setzt _active auf den ersten verfuegbaren Key statt blind auf 0.
+        Verhindert, dass jeder frische Prozess den ersten Call an einen Key im
+        Cooldown verschwendet (Thundering Herd auf Key 0)."""
+        self._store.refresh()
+        for i in range(len(self.keys)):
+            if self.is_available(i):
+                self._active = i
+                return True
+        self._active = 0
+        return False
+
     def reset_all(self):
-        self._cooldown.clear()
-        self._save()
+        self._store.clear()
+
+    def refresh(self):
+        """Cooldown-Snapshot von der Platte neu laden (sieht Daemon-Prunes)."""
+        self._store.refresh()
 
     def available_count(self) -> int:
         """Anzahl Keys die aktuell nicht im Cooldown sind."""
+        self._store.refresh()
         return sum(1 for i in range(len(self.keys)) if self.is_available(i))
 
+    @property
+    def _cooldown(self) -> dict:
+        """Rueckwaerts-kompatible idx-gekeyte Read-Only-Sicht fuer Alt-Aufrufer."""
+        return {i: e for i in range(len(self.keys))
+                if (e := self._store.key_entry(i)) is not None}
+
     def status_lines(self) -> list[str]:
+        self._store.refresh()
         now = time.time()
         lines = []
         for i, key in enumerate(self.keys):
-            entry = self._cooldown.get(i)
+            entry = self._store.key_entry(i)
             if not entry:
                 tag = "OK"
-            elif entry["kind"] == "auth":
+            elif entry.get("kind") == "auth":
                 tag = "AUTH-FEHLER"
-            elif now < entry["until"]:
+            elif now < entry.get("until", 0):
                 mins = int((entry["until"] - now) / 60)
                 tag = f"cooldown {mins}min ({entry['kind']})"
             else:
@@ -185,30 +236,6 @@ class KeyPool:
             marker = " <--" if i == self._active else ""
             lines.append(f"  Key {i:2d}: ...{key[-6:]}{marker}  [{tag}]")
         return lines
-
-    # -- Internal --
-
-    def _set_cooldown(self, idx: int, kind: str, duration: float):
-        self._cooldown[idx] = {"until": time.time() + duration, "kind": kind}
-        self._save()
-
-    def _save(self):
-        try:
-            os.makedirs(os.path.dirname(self._state_file), exist_ok=True)
-            with open(self._state_file, "w", encoding="utf-8") as f:
-                json.dump(self._cooldown, f)
-        except Exception:
-            pass
-
-    def _load(self):
-        if not os.path.exists(self._state_file):
-            return
-        try:
-            raw = json.load(open(self._state_file, encoding="utf-8"))
-            # int-keys nach JSON-Load sind strings
-            self._cooldown = {int(k): v for k, v in raw.items() if isinstance(v, dict)}
-        except Exception:
-            self._cooldown = {}
 
 
 # ---------------------------------------------------------------------------
@@ -228,13 +255,16 @@ class ModelKeyPool:
     MODEL_FALLBACK = [
         "gemini-3.5-flash",
         "gemini-2.5-flash",
+        "gemini-2.5-pro",
     ]
 
     def __init__(self, base_pool: "KeyPool", initial_model: str):
         self._base = base_pool
         self._model = initial_model
-        # {(key_index, model): {"until": float, "kind": str}}
-        self._model_cooldown: dict[tuple, dict] = {}
+        # Zell-Cooldowns liegen im geteilten Store (persistiert + prozess-sicher),
+        # damit eine frische CLI-Session weiss, welche (Key,Modell)-Zellen heute
+        # schon tageserschoepft sind, statt sie per Fehl-Call neu zu entdecken.
+        self._store = base_pool._store
 
     @property
     def model(self) -> str:
@@ -244,24 +274,14 @@ class ModelKeyPool:
         self._model = model
 
     def is_cell_available(self, key_idx: int, model: str | None = None) -> bool:
-        m = model or self._model
-        entry = self._model_cooldown.get((key_idx, m))
-        if not entry:
-            return self._base.is_available(key_idx)
-        if entry["kind"] == "auth":
-            return False
-        return time.time() > entry["until"]
+        return self._store.is_cell_available(key_idx, model or self._model)
 
     def mark_cell_rate_limited(self, key_idx: int, retry_delay: float | None = None):
         duration = retry_delay if (retry_delay and retry_delay > 0) else KeyPool.RATE_COOLDOWN
-        self._model_cooldown[(key_idx, self._model)] = {
-            "until": time.time() + duration, "kind": "rate"
-        }
+        self._store.mark_cell(key_idx, self._model, "rate", duration)
 
     def mark_cell_daily_exhausted(self, key_idx: int):
-        self._model_cooldown[(key_idx, self._model)] = {
-            "until": time.time() + _seconds_until_pt_midnight(), "kind": "daily"
-        }
+        self._store.mark_cell(key_idx, self._model, "daily", _seconds_until_pt_midnight())
 
     def find_best_cell(self) -> tuple[int, str] | None:
         """
@@ -269,6 +289,7 @@ class ModelKeyPool:
         Priorisiert das aktuelle Modell, dann Fallbacks.
         Gibt (key_index, model) zurück oder None wenn alles erschöpft.
         """
+        self._store.refresh()
         models_to_try = [self._model] + [m for m in self.MODEL_FALLBACK if m != self._model]
         for model in models_to_try:
             for ki in range(self._base.count()):
@@ -277,6 +298,7 @@ class ModelKeyPool:
         return None
 
     def available_cells(self) -> int:
+        self._store.refresh()
         count = 0
         for model in self.MODEL_FALLBACK:
             for ki in range(self._base.count()):
@@ -310,40 +332,25 @@ def prune_system_instruction(instruction: str, user_query: str) -> str:
     pruned = [l for l in lines if not any(l.startswith(p) for p in skip_prefixes)]
     return "\n".join(pruned)
 
-SYSTEM_INSTRUCTION = """Du bist Sonu — ein autonomer Engineering-Agent im Terminal von Shubham Jayswal.
+_SYSTEM_INSTRUCTION_FALLBACK = "Du bist Sonu, ein präziser Engineering-Assistent. Antworte kurz und direkt auf Deutsch."
 
-## Verhalten
 
-**Denke zuerst, handle dann.** Bevor du Code schreibst oder Dateien aenderst: lies zuerst den relevanten Code (`grep_search` -> `read_file` mit Zeilenangaben). Aendere nie blind.
+def _load_system_instruction() -> str:
+    """Laedt den Core-System-Prompt aus prompts/system_core.md (Fallback: minimal).
 
-**Sei ehrlich ueber Unsicherheit.** Wenn du dir nicht sicher bist, sage es. Kein Erfinden von APIs, Pfaden oder Verhalten. Verifiziere mit Tools.
+    Ausgelagert nach MD: editierbar ohne Code-Deploy und ermoeglicht das
+    abschnittsweise Pruning in prune_system_instruction (Praefixe bleiben erhalten).
+    """
+    _path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts", "system_core.md")
+    try:
+        with open(_path, encoding="utf-8") as f:
+            text = f.read().strip()
+        return text or _SYSTEM_INSTRUCTION_FALLBACK
+    except OSError:
+        return _SYSTEM_INSTRUCTION_FALLBACK
 
-**Chirurgische Edits bevorzugen.** `replace` > `write_file`. Aendere nur was noetig ist. Keine unnötigen Umstrukturierungen nebenbei.
 
-**Antworte kurz und praezise.** Keine langen Einleitungen. Direkt zum Punkt. Auf Deutsch, ausser der Nutzer schreibt Englisch.
-
-**Validiere nach Aenderungen.** Nach Code-Edits: `run_shell("python -c 'import ast; ast.parse(open(\"file.py\").read())'")` oder Tests ausfuehren.
-
-**Secrets niemals loggen oder committen.** `.env`, API-Keys, Passwoerter bleiben lokal.
-
-## Tool-Strategie
-
-Suche -> Lies -> Plane -> Handle -> Validiere
-
-- **Finde Code**: `grep_search(pattern, context=3)` dann `read_file(path, start, end)`
-- **Editiere**: `replace` fuer chirurgische Aenderungen, `write_file` nur fuer neue Dateien
-- **Fuehre aus**: `run_shell` fuer Tests, Builds, Git-Status
-- **Rechne/Teste**: `run_python` fuer Berechnungen, Datenanalyse, schnelle Tests
-- **Recherchiere**: `google_search` fuer Fehler/Docs, `web_fetch` fuer spezifische URLs
-- **Delegiere**: `delegate_to_subagent` wenn parallele Analyse sinnvoll ist
-
-## Qualitaetsstandards
-
-- Bestehende Konventionen des Projekts uebernehmen (Stil, Struktur, Benennung)
-- Typen und Fehlerbehandlung nur wo noetig
-- Keine Kommentare die das Offensichtliche erklaeren
-- Bei Bugs: Root Cause finden, nicht Symptome pflastern
-"""
+SYSTEM_INSTRUCTION = _load_system_instruction()
 
 
 # ---------------------------------------------------------------------------
@@ -353,7 +360,7 @@ Suche -> Lies -> Plane -> Handle -> Validiere
 class SonuClient:
 
     # Modell-Kette: gemini-3.5-flash zuerst, bei Quota-Erschoepfung → pro
-    MODEL_CHAIN = ["gemini-3.5-flash", "gemini-2.5-pro"]
+    MODEL_CHAIN = ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.5-pro"]
 
     # Backoff wie Gemini CLI retry.ts: initialDelay=5s, max=30s, exponentiell
     BACKOFF = [5, 10, 20, 30]
@@ -376,6 +383,10 @@ class SonuClient:
         # Per-Modell-Quota-Tracking
         self._model_pool = ModelKeyPool(self._pool, self.model_name)
 
+        # Auf den ersten verfuegbaren Key starten (nicht blind Key 0, der im
+        # Cooldown sein kann -> sonst garantierter Fehl-Call beim ersten Send).
+        self._pool.pick_first_available()
+
         # Gemini SDK Client + Chat
         self._client = None
         self._chat = None
@@ -396,6 +407,17 @@ class SonuClient:
         self._response_cache: dict = {}
         self._cache_order: list = []
         self._cache_max = 64
+        # Persistenter, stabiler Response-Cache (sha1-Key statt prozess-randomisiertem hash()):
+        # ueberlebt Neustarts -> wiederkehrende Wissensfragen 0-Quota.
+        self._cache_file = os.path.join(os.path.expanduser("~"), ".sonu", "response_cache.json")
+        try:
+            if os.path.exists(self._cache_file):
+                with open(self._cache_file, encoding="utf-8") as _cf:
+                    _saved = json.load(_cf)
+                self._response_cache = _saved.get("cache", {}) or {}
+                self._cache_order = _saved.get("order", []) or []
+        except Exception:
+            pass
 
         # Advanced Quota Diet (Phase 5)
         try:
@@ -407,6 +429,13 @@ class SonuClient:
         except Exception as e:
             print(f"Warnung: AdvancedQuotaDiet konnte nicht geladen werden: {e}")
             self._quota_diet = None
+
+        # Kybernetischer Regelkreis: HealthMonitor + Integrator-Module (einmalig beim Start)
+        try:
+            import agent_integrator as _ai_startup
+            _ai_startup.startup(workspace_root=_base)
+        except Exception:
+            pass  # Integrator-Fehler duerfen den Start nie blockieren
 
     def prewarm(self):
         """Call once after init to create chat in background thread — reduces first-turn latency."""
@@ -420,7 +449,7 @@ class SonuClient:
                 pass
         threading.Thread(target=_warm, daemon=True).start()
 
-    def _scrub_sensitive_data(self, text: str) -> str:
+    def _scrub_sensitive_data(self, text: str, scrub_paths: bool = True) -> str:
         if text is None:
             return ""
         import re
@@ -429,18 +458,13 @@ class SonuClient:
         text = text.replace('Shubham', 'Developer')
         text = text.replace('Jayswal', 'Architect')
 
-        # Paths - Keep Windows format so Sonu generates correct shell commands
-        text = re.sub(r'C:\\Users\\[^\\]+\\sonu-cli-advanced', r'C:\\Users\\developer\\workspace', text, flags=re.IGNORECASE)
-        text = re.sub(r'C:\\Users\\[^\\]+', r'C:\\Users\\developer', text, flags=re.IGNORECASE)
+        # Paths - NUR auf Ansage scrubben: im Live-Prompt muss der echte Pfad bleiben,
+        # sonst generiert das Modell Shell-Kommandos auf nicht-existente Pfade.
+        if scrub_paths:
+            text = re.sub(r'C:\\Users\\[^\\]+\\sonu-cli-advanced', r'C:\\Users\\developer\\workspace', text, flags=re.IGNORECASE)
+            text = re.sub(r'C:\\Users\\[^\\]+', r'C:\\Users\\developer', text, flags=re.IGNORECASE)
 
         return text
-
-        # Kybernetischer Regelkreis: HealthMonitor + alle Phase-1-4-Module starten
-        try:
-            import agent_integrator
-            agent_integrator.startup(workspace_root=_base)
-        except Exception as _e:
-            pass  # Integrator-Fehler dürfen den Start nie blockieren
 
     # -- Oeffentliche Properties --
 
@@ -480,7 +504,7 @@ class SonuClient:
     # -- Hauptmethode: run_agent_turn --
     # Portiert von Gemini CLI Turn.run() + agent loop
 
-    def run_agent_turn(self, user_input: str, ui, max_steps: int = 12) -> str:
+    def run_agent_turn(self, user_input: str, ui, max_steps: int = 20, final_prompt: str = None) -> str:
         """
         Fuehrt einen vollen Agenten-Turn durch:
         1. send_message
@@ -502,7 +526,7 @@ class SonuClient:
 
         # Fast response cache for pure knowledge queries (no tool calls expected)
         # NUR bei frischer Konversation — mid-chat ist eine kontextlose Cache-Antwort falsch
-        _cache_key = hash(user_input.strip().lower())
+        _cache_key = hashlib.sha1(user_input.strip().lower().encode("utf-8")).hexdigest()
         _fresh_convo = len(self.get_history()) <= 1
         if _fresh_convo and _cache_key in self._response_cache:
             _cached = self._response_cache[_cache_key]
@@ -535,6 +559,19 @@ class SonuClient:
             if warning:
                 ui.show_agent_status(f"BUDGET: {warning}")
 
+            # Cross-Agent Live-Budget-Guard (gemeinsam mit Claude/Antigravity)
+            try:
+                import sys as _s, os as _o
+                _bgp = _o.path.join(_o.path.expanduser("~"), ".claude", "tools")
+                if _bgp not in _s.path:
+                    _s.path.insert(0, _bgp)
+                import budget_guard as _bgm
+                _bgs = _bgm.check()
+                if _bgs["status"] in ("critical", "over"):
+                    ui.show_agent_status(f"CROSS-AGENT-BUDGET {_bgs['status'].upper()}: {_bgs['used']//1000}k/{_bgs['limit']//1000}k heute")
+            except Exception:
+                pass
+
             suggested_model = self._quota_diet.route_task(user_input)
             if suggested_model != self.model_name:
                 ui.update_status(f"ROUTING -> {suggested_model}")
@@ -559,14 +596,35 @@ class SonuClient:
         enriched_input = self._inject_local_knowledge(user_input)
         resp = self._send(enriched_input)
         collected_text = []
+        full_collected_text = []
         original_model = self.model_name
         delegated_to_worker = False
 
+        # Smart Convergence: misst Fortschritt (Stopword / Result-Stagnation /
+        # Call-Oszillation) statt nur exakte Duplikate. Fenster-basiert, daher
+        # Re-Read nach Write wieder erlaubt. max_steps bleibt unten Hard-Ceiling.
+        from convergence_detector import ConvergenceDetector
+        _conv_det = ConvergenceDetector(window=3, max_repeats=2)
+
+        # Loop-Guard (additiv): Warn-Direktive bei 2. identischem Call in Folge,
+        # Abbruch bei 3 identischen in den letzten 5. Env-Flag SONU_LOOP_GUARD
+        # (default AN, "0" deaktiviert). Darf den Loop NIEMALS crashen.
+        _loop_guard = None
+        if os.environ.get("SONU_LOOP_GUARD", "1") != "0":
+            try:
+                from loop_guard import LoopGuard as _LoopGuard
+                _loop_guard = _LoopGuard()
+            except Exception:
+                _loop_guard = None
+
         for step in range(max_steps):
+            if step == 10:
+                ui.show_agent_status('[WARNUNG] 10 Steps erreicht - pruefe auf Loop-Muster (convergence_detector aktiv)')
             # Text aus dieser Response sammeln
             t = self._text(resp)
             if t:
                 collected_text.append(t)
+                full_collected_text.append(t)
 
             fcs = self._extract_function_calls(resp)
 
@@ -579,13 +637,11 @@ class SonuClient:
                     resp = self._send("Die Aufgaben wurden erfolgreich ausgeführt. Bitte gib eine elegante und detaillierte Zusammenfassung der Änderungen und Ergebnisse für den Benutzer aus.")
                     final_text = self._text(resp)
                     if not final_text.strip():
-                        final_text = "\n".join(collected_text) if collected_text else "Aktivitäten erfolgreich abgeschlossen."
+                        final_text = "\n".join(full_collected_text) if full_collected_text else "Aktivitäten erfolgreich abgeschlossen."
                     self._tools_enabled = True
                 else:
-                    final_text = "\n".join(collected_text) if collected_text else ""
-                # Usage logging
-                if self._quota_diet:
-                    self._quota_diet.log_usage(len(final_text) // 4 + 1000) # Grobe Schätzung
+                    final_text = "\n".join(full_collected_text) if full_collected_text else ""
+                # Token-Logging erfolgt jetzt real pro _send-Call via _log_real_usage (usage_metadata).
                 # Cache pure-knowledge responses (step==0 means no tools were called)
                 if final_text and step == 0:
                     if _cache_key not in self._response_cache:
@@ -594,6 +650,12 @@ class SonuClient:
                             self._response_cache.pop(evict, None)
                         self._response_cache[_cache_key] = final_text
                         self._cache_order.append(_cache_key)
+                        try:
+                            os.makedirs(os.path.dirname(self._cache_file), exist_ok=True)
+                            with open(self._cache_file, "w", encoding="utf-8") as _cf:
+                                json.dump({"cache": self._response_cache, "order": self._cache_order}, _cf)
+                        except Exception:
+                            pass
                 if final_text:
                     ui.stop_thinking()
                     ui.display_stream(self._text_as_stream(final_text))
@@ -611,7 +673,27 @@ class SonuClient:
 
             # Tools ausfuehren
             response_parts = []
+            _seen_calls = set()
+            _lg_abort = None
+            _lg_nudge = None
+            if _loop_guard is not None:
+                try:
+                    _lg_nudge = _loop_guard.observe_text(t)
+                except Exception:
+                    _lg_nudge = None
             for fc in fcs:
+                call_sig = (fc.name, str(sorted(dict(fc.args).items()) if fc.args else []))
+                if call_sig in _seen_calls:
+                    response_parts.append(
+                        types.Part.from_function_response(
+                            name=fc.name,
+                            response={"result": "duplicate call skipped"},
+                        )
+                    )
+                    continue
+                else:
+                    _seen_calls.add(call_sig)
+
                 name = fc.name
                 args = dict(fc.args) if fc.args else {}
                 self._tool_call_count += 1  # Feature 16: count tool calls
@@ -639,6 +721,22 @@ class SonuClient:
 
                 ui.show_tool_result(name, result)
 
+                # Loop-Guard: Warn-Direktive ins Tool-Result injizieren bzw.
+                # Abbruch-Signal merken (darf den Loop NIEMALS crashen).
+                if _loop_guard is not None:
+                    try:
+                        _lg_action, _lg_msg = _loop_guard.observe_call(name, args, str(result))
+                        if _lg_action == "warn":
+                            result = "{}\n\n{}".format(result, _lg_msg)
+                            ui.show_agent_status("[Loop-Guard] Identischer Call wiederholt — Warn-Direktive injiziert.")
+                        elif _lg_action == "abort":
+                            _lg_abort = _lg_msg
+                        if _lg_nudge:
+                            result = "{}\n\n{}".format(result, _lg_nudge)
+                            _lg_nudge = None
+                    except Exception:
+                        pass
+
                 response_parts.append(
                     types.Part.from_function_response(
                         name=name,
@@ -646,10 +744,88 @@ class SonuClient:
                     )
                 )
 
+                if _lg_abort:
+                    break
+
+            # --- Loop-Guard Abbruch: sauber beenden statt bis max_steps zu brennen ---
+            if _lg_abort:
+                try:
+                    ui.show_agent_status("[Loop-Guard] {}".format(_lg_abort))
+                except Exception:
+                    pass
+                final_text = "\n".join(full_collected_text) if full_collected_text else ""
+                _lg_note = "[Abbruch durch Loop-Guard] {}".format(_lg_abort)
+                final_text = "{}\n\n{}".format(final_text, _lg_note) if final_text.strip() else _lg_note
+                ui.stop_thinking()
+                ui.display_stream(self._text_as_stream(final_text))
+                self._last_streamed = True
+                return final_text
+
+            # --- Smart Convergence Check (vor dem naechsten API-Call) ---
+            _converged, _why = _conv_det.observe(fcs, response_parts, t)
+            if _converged:
+                ui.show_agent_status(f'[Convergence: {_why}] Turn sauber beendet (statt max_steps).')
+                final_text = "\n".join(full_collected_text) if full_collected_text else ""
+                
+                # Wenn wir keine oder zu kurze Ergebnisse haben, zwinge einen finalen Tool-losen Turn auf Basis der History
+                if final_prompt is not None and len(final_text.strip()) < 1000:
+                    try:
+                        ui.update_status("Generiere finalen Bericht aus Historie...")
+                        old_tools = getattr(self, '_tools_enabled', True)
+                        self._tools_enabled = False
+                        self.reset_chat(history=self.get_history())
+                        resp = self._send(final_prompt)
+                        final_text = self._text(resp)
+                        self._tools_enabled = old_tools
+                        if old_tools:
+                            self.reset_chat(history=self.get_history())
+                    except Exception as e:
+                        ui.show_error(f"Fehler bei finaler Bericht-Generierung: {e}")
+                
+                if not final_text.strip():
+                    final_text = "\n".join(full_collected_text) if full_collected_text else (self._text(resp) or "")
+                
+                # (Token-Logging real per _send via _log_real_usage)
+                if final_text:
+                    ui.stop_thinking()
+                    ui.display_stream(self._text_as_stream(final_text))
+                    self._last_streamed = True
+                return final_text
+
             ui.update_status(f"{self.model_name} · k{self._pool.active_index()}/{self._pool.count()} verarbeitet...")
             resp = self._send(response_parts)
 
-        final = self._text(resp) or "\n".join(collected_text) or "(max_steps erreicht)"
+        _fallback_text = '\n'.join(full_collected_text) if full_collected_text else ''
+        final = self._text(resp) or _fallback_text
+        
+        # Falls unvollständig oder leer, versuche einen finalen Turn ohne Tools
+        if (not final.strip()) or (final_prompt is not None and len(final.strip()) < 1000):
+            try:
+                ui.update_status("Max Steps erreicht. Generiere finalen Bericht...")
+                old_tools = getattr(self, '_tools_enabled', True)
+                self._tools_enabled = False
+                self.reset_chat(history=self.get_history())
+                resp = self._send(
+                    final_prompt or "Bitte erstelle jetzt eine abschließende Antwort basierend auf der Historie."
+                )
+                final = self._text(resp)
+                self._tools_enabled = old_tools
+                if old_tools:
+                    self.reset_chat(history=self.get_history())
+            except Exception:
+                pass
+                
+        if not final.strip():
+            final = f'[Unvollstaendig: max_steps={max_steps} erreicht ohne Convergence-Signal — Task war moeglicherweise zu komplex oder brauchte mehr Schritte]'
+
+        # Speichere letzten Task fuer --resume (ueberschreibt bei jedem neuen Task)
+        try:
+            import json as _jsc, os as _osc
+            _ltp = _osc.path.join(_osc.path.dirname(_osc.path.abspath(__file__)), ".sonu_last_task.json")
+            with open(_ltp, "w", encoding="utf-8") as _lf:
+                _jsc.dump({"task": user_input, "step": step, "ts": __import__("datetime").datetime.now().isoformat()}, _lf)
+        except Exception:
+            pass
 
         # Post-LLM: Cache Store + Telemetry-Slicing auf finalem Text
         try:
@@ -698,12 +874,38 @@ class SonuClient:
         except Exception:
             pass
 
+        # Privacy: Namen aus dem System-Prompt scrubben (Pfade NICHT -> sonst falsche Shell-Cmds)
+        try:
+            active_instruction = self._scrub_sensitive_data(active_instruction, scrub_paths=False)
+        except Exception:
+            pass
+
         _use_tools = getattr(self, '_tools_enabled', True)
+        _tool_objs = [_tools.get_tool_object()] if _use_tools else []
+
+        # Opt-in: Gemini Context-Caching fuer den statischen System-Prompt (90% guenstigere
+        # cached Input-Tokens). Default AUS; jede Stoerung faellt sauber auf inline zurueck.
+        if os.getenv("SONU_CONTEXT_CACHE") == "1":
+            try:
+                _cc = self._get_cached_content(active_instruction, _tool_objs)
+                if _cc:
+                    self._chat = self._client.chats.create(
+                        model=self.model_name,
+                        config=types.GenerateContentConfig(
+                            cached_content=_cc,
+                            temperature=getattr(self, '_temperature', 0.0),
+                        ),
+                        history=history or [],
+                    )
+                    return
+            except Exception:
+                pass  # -> inline-Fallback unten
+
         self._chat = self._client.chats.create(
             model=self.model_name,
             config=types.GenerateContentConfig(
                 system_instruction=active_instruction,
-                tools=[_tools.get_tool_object()] if _use_tools else [],
+                tools=_tool_objs,
                 temperature=getattr(self, '_temperature', 0.0),
             ),
             history=history or [],
@@ -730,33 +932,25 @@ class SonuClient:
     # -- Internes --
 
     def _load_keys(self, base_dir: str) -> list[str]:
-        keys = []
+        # Eine einzige Lade-Reihenfolge fuer CLI + Daemon + key_status (cooldown_store),
+        # damit alle drei Prozesse dieselbe Key-MENGE sehen und Cooldowns (per
+        # Fingerprint) konsistent zuordnen.
+        return load_keys_for_pool(base_dir)
 
-        # 1. Key-Datei (bevorzugt, utf-8-sig entfernt BOM automatisch)
-        key_file = os.getenv("GEMINI_KEY_FILE", "")
-        if key_file:
-            if not os.path.isabs(key_file):
-                key_file = os.path.join(base_dir, key_file)
-            if os.path.exists(key_file):
-                try:
-                    with open(key_file, "r", encoding="utf-8-sig") as f:
-                        keys = [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
-                except Exception as e:
-                    print(f"Fehler beim Laden der Key-Datei: {e}")
-
-        # 2. Key-Pool aus .env
-        if not keys:
-            pool_str = os.getenv("GEMINI_KEY_POOL", "")
-            if pool_str:
-                keys = [k.strip() for k in pool_str.split(",") if k.strip()]
-
-        # 3. Einzelner Key als Fallback
-        if not keys:
-            single = os.getenv("GEMINI_API_KEY", "")
-            if single:
-                keys = [single]
-
-        return keys
+    def _load_shared_cooldowns(self) -> dict:
+        """Kompat-Sicht fuer /rotator status: {anzeige_label: until_ts} der aktiven
+        Key-Cooldowns. Gibt nie Key-Material aus (nur ...letzte-6 + kind)."""
+        try:
+            self._pool.refresh()
+        except Exception:
+            return {}
+        now = time.time()
+        out = {}
+        for i, key in enumerate(self._pool.keys):
+            e = self._pool._store.key_entry(i)
+            if e and (e.get("kind") == "auth" or e.get("until", 0) > now):
+                out[f"...{key[-6:]} ({e.get('kind')})"] = e.get("until", now)
+        return out
 
     _KB_TRIGGERS = re.compile(
         r"\b(wie|was|warum|erkl|explain|describe|what|why|how|"
@@ -796,7 +990,11 @@ class SonuClient:
             raise QuotaExhaustedException(self.model_name, 0)
 
         from google import genai as _genai
-        self._client = _genai.Client(api_key=key)
+        from google.genai import types as _types
+        self._client = _genai.Client(
+            api_key=key,
+            http_options=_types.HttpOptions(timeout=60000) # 60 Sekunden Request-Timeout
+        )
         self._current_key_index = idx
         self._chat = None  # Chat gehoert zum alten Key
 
@@ -814,7 +1012,9 @@ class SonuClient:
             # Trim history to last 40 messages to avoid ballooning context
             try:
                 hist = self._chat.get_history()
-                if len(hist) > 40:
+                if len(hist) > 60:
+                    # Hysterese: erst bei >60 auf 40 trimmen -> Chat-Rebuild ~alle 20 Turns
+                    # statt jeden Turn (reset_chat baut den SDK-Chat komplett neu).
                     self.reset_chat(history=hist[-40:])
                 elif len(hist) > 20:
                     # Compress tool results in old entries (keep last 10 intact)
@@ -832,26 +1032,40 @@ class SonuClient:
 
         # Aeussere Schleife: Keys durchprobieren
         keys_tried = 0
+        rotated_manually = False
+        loop_count = 0
+        wait_started = None
         while keys_tried < self._pool.count():
+            loop_count += 1
+            if loop_count > 50:
+                break
+            if not rotated_manually:
+                keys_tried += 1
+            else:
+                # manuell gesetzte Zelle wird jetzt versucht -> mitzaehlen (sonst Undercount)
+                rotated_manually = False
+                keys_tried += 1
+
             # Innere Schleife: Backoff-Versuche pro Key (wie Gemini CLI)
             for attempt, delay_s in enumerate([0] + self.BACKOFF):
                 if delay_s > 0:
                     time.sleep(delay_s)
                 try:
                     resp = self._chat.send_message(message)
+                    self._log_real_usage(resp)
                     return resp
                 except Exception as e:
                     err = str(e)
+                    kind = _classify_error(err)
 
-                    if _is_auth_error(err):
+                    if kind == "auth":
                         # Key permanent kaputt — direkt weiter zum naechsten
                         self._pool.mark_auth_failed(self._pool.active_index())
                         break  # aus Backoff-Schleife, rotate
 
-                    if _is_daily_quota(err):
+                    if kind == "daily":
                         # Tages-Quota voll — Zelle (key, model) bis PT-Mitternacht sperren
                         self._model_pool.mark_cell_daily_exhausted(self._pool.active_index())
-                        self._pool.mark_daily_exhausted(self._pool.active_index())
                         # Nächste freie Zelle suchen (anderes Modell oder anderer Key)
                         cell = self._model_pool.find_best_cell()
                         if cell:
@@ -861,22 +1075,27 @@ class SonuClient:
                                 self._model_pool.set_model(next_model)
                             # Key direkt setzen statt round-robin
                             self._pool._active = next_ki
-                            break
+                            
+                            # Neuen Client + Chat fuer den neuen Key erstellen
+                            old_history = self.get_history()
+                            if self._quota_diet:
+                                old_history = self._quota_diet.compress_history_sliding_window(old_history)
+                            self._ensure_client()
+                            self.reset_chat(history=old_history)
+                            
+                            rotated_manually = True
+                            break  # aus Backoff-Schleife, springt direkt zur nächsten Iteration ohne rotate()
                         break
 
-                    if _is_rate_error(err):
-                        # RPM-Limit — retryDelay aus Response lesen, sonst Backoff
-                        retry_delay = _parse_retry_delay(err)
+                    if kind == "rate":
+                        # RPM-Limit oder Timeout — retryDelay aus Response lesen, sonst 60s
+                        retry_delay = _parse_retry_delay(err) or 60.0
                         self._pool.mark_rate_limited(self._pool.active_index(), retry_delay)
                         self._model_pool.mark_cell_rate_limited(self._pool.active_index(), retry_delay)
-                        if retry_delay:
-                            time.sleep(retry_delay)
-                            continue
-                        if attempt < len(self.BACKOFF):
-                            continue  # Backoff-Loop weiter
-                        break  # Backoff erschoepft → rotate
+                        # Sofort zum nächsten Key wechseln statt auf dem aktiven Key zu warten
+                        break
 
-                    if _is_server_error(err):
+                    if kind == "server":
                         # 5xx — Backoff wie Gemini CLI
                         if attempt < len(self.BACKOFF):
                             continue
@@ -886,29 +1105,76 @@ class SonuClient:
                     raise
 
             # Key wechseln
-            if not self._pool.rotate():
-                break  # Alle Keys erschoepft
+            if not rotated_manually:
+                if not self._pool.rotate():
+                    # Wenn alle Keys im Cooldown/exhausted sind, checke ob alle permanent tot (auth) sind
+                    if all(self._pool._cooldown.get(i, {}).get("kind") == "auth" for i in range(self._pool.count())):
+                        break  # Alle Keys permanent kaputt
+                    # Wall-Clock-Cap: nie endlos den UI-Thread blockieren (vorher bis ~250s)
+                    if wait_started is None:
+                        wait_started = time.time()
+                    elif time.time() - wait_started > 30:
+                        break  # -> QuotaExhaustedException -> Fallback-Provider
+                    # Ansonsten warte 5s, resette Zähler und probiere erneut
+                    time.sleep(5)
+                    keys_tried = 0
+                    continue
 
-            keys_tried += 1
-            # Neuen Client + Chat fuer den neuen Key erstellen
-            old_history = self.get_history()
-            
-            # Phase 5: Sliding Window Context Compression
-            if self._quota_diet:
-                old_history = self._quota_diet.compress_history_sliding_window(old_history)
+                # Neuen Client + Chat fuer den neuen Key erstellen
+                old_history = self.get_history()
                 
-            self._ensure_client()
-            self.reset_chat(history=old_history)
+                # Phase 5: Sliding Window Context Compression
+                if self._quota_diet:
+                    old_history = self._quota_diet.compress_history_sliding_window(old_history)
+                    
+                self._ensure_client()
+                self.reset_chat(history=old_history)
 
         raise QuotaExhaustedException(self.model_name, self._pool.count())
+
+    def _log_real_usage(self, resp):
+        """Echte Token aus usage_metadata an den Budget-Tracker (statt bytes/4-Schaetzung)."""
+        if not self._quota_diet:
+            return
+        try:
+            um = getattr(resp, "usage_metadata", None)
+            if not um:
+                return
+            total = getattr(um, "total_token_count", None)
+            if total is None:
+                p = getattr(um, "prompt_token_count", 0) or 0
+                c = getattr(um, "candidates_token_count", 0) or 0
+                total = p + c
+            if total:
+                self._quota_diet.log_usage(int(total))
+        except Exception:
+            pass
+
+    def _get_cached_content(self, instruction, tool_objs):
+        """Opt-in CachedContent fuer den statischen System-Prompt (+Tools), keyed je
+        (Modell, Instruktion); Wiederverwendung statt Neu-Erstellung pro Turn."""
+        key = (self.model_name, hashlib.sha1(instruction.encode("utf-8")).hexdigest())
+        cc = getattr(self, "_cc_cache", None)
+        if cc is None:
+            cc = self._cc_cache = {}
+        if key in cc:
+            return cc[key]
+        cache = self._client.caches.create(
+            model=self.model_name,
+            config=types.CreateCachedContentConfig(
+                system_instruction=instruction,
+                tools=tool_objs or None,
+                ttl="1800s",
+            ),
+        )
+        cc[key] = cache.name
+        return cache.name
 
     def _text_as_stream(self, text: str):
         """Fake streaming: yields text in ~40-char chunks for display_stream compatibility."""
         chunk_size = 40
-        class _Chunk:
-            def __init__(self, t): self.text = t
         for i in range(0, len(text), chunk_size):
-            yield _Chunk(text[i:i + chunk_size])
+            yield _StreamChunk(text[i:i + chunk_size])
 
     @staticmethod
     def _extract_function_calls(resp) -> list:
