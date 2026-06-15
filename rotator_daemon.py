@@ -1,9 +1,10 @@
 import os
-import json
 import time
 import logging
 from google import genai
 from google.genai import types
+
+from cooldown_store import CooldownStore, load_keys_for_pool
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
@@ -32,103 +33,53 @@ PROBE_MODEL = "gemini-3.5-flash"
 
 class APIRotatorDaemon:
     def __init__(self):
+        from dotenv import load_dotenv
+        load_dotenv(ENV_PATH, override=True)
         self.cooldown_file = COOLDOWN_FILE
         self.keys = self._load_keys()
+        # Geteilter SSOT-Store (fingerprint-gekeyt). Dieselbe Datei + dieselbe
+        # Key-Menge wie die CLI -> kein Index-Drift, kein Clobbering-Race.
+        self.store = CooldownStore(self.cooldown_file, self.keys)
         self.running = True
         logger.info(f"Rotator Daemon initialisiert mit {len(self.keys)} Keys.")
 
     def _load_keys(self):
-        from dotenv import load_dotenv
-        load_dotenv(ENV_PATH, override=True)
-        keys = []
-        key_file = os.getenv("GEMINI_KEY_FILE", "").strip()
-        if key_file:
-            if not os.path.isabs(key_file):
-                key_file = os.path.join(BASE_DIR, key_file)
-            if os.path.exists(key_file):
-                try:
-                    with open(key_file, "r", encoding="utf-8-sig") as f:
-                        keys.extend(k.strip() for k in f if k.strip() and not k.strip().startswith("#"))
-                except Exception as e:
-                    logger.error(f"Fehler beim Laden von GEMINI_KEY_FILE: {e}")
-        pool = os.getenv("GEMINI_KEY_POOL", "")
-        if pool:
-            keys.extend(k.strip() for k in pool.split(",") if k.strip())
-        standalone = os.getenv("GEMINI_API_KEY")
-        if standalone and standalone not in keys:
-            keys.insert(0, standalone)
-        return list(dict.fromkeys(keys))
-
-    def _load_cooldowns(self):
-        # KeyPool-Format: {idx_str: {"until": float, "kind": str}}
-        if not os.path.exists(self.cooldown_file):
-            return {}
-        try:
-            with open(self.cooldown_file, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            return {k: v for k, v in raw.items() if isinstance(v, dict)}
-        except Exception:
-            return {}
-
-    def _save_cooldowns(self, cooldowns):
-        try:
-            now = time.time()
-            # Abgelaufene (außer auth) entfernen — passives Pruning, kostenlos
-            active = {
-                k: v for k, v in cooldowns.items()
-                if v.get("kind") == "auth" or v.get("until", 0) > now
-            }
-            with open(self.cooldown_file, "w", encoding="utf-8") as f:
-                json.dump(active, f)
-            return len(cooldowns) - len(active)
-        except Exception as e:
-            logger.error(f"Fehler beim Speichern: {e}")
-            return 0
+        # Dieselbe Lade-Reihenfolge wie die CLI (cooldown_store): DPAPI-Store zuerst.
+        # Frueher las der Daemon nur GEMINI_KEY_FILE/.env -> nach 'purge-env' 0 Keys
+        # und ein anderes Key-Set als die CLI.
+        return load_keys_for_pool(BASE_DIR)
 
     def check_health(self):
-        cooldowns = self._load_cooldowns()
-        if not cooldowns:
-            return
-        now = time.time()
+        self.store.refresh()
 
-        # Passiver Pruner (Default): nur abgelaufene Einträge wegräumen — kein API-Call.
-        # KeyPool probiert abgelaufene Keys bei echten Requests von selbst wieder.
+        # Passiver Pruner (Default): abgelaufene Einträge wegräumen — kein API-Call.
+        # Der Pool probiert abgelaufene Keys bei echten Requests ohnehin selbst wieder.
         if not PROBE_ENABLED:
-            pruned = self._save_cooldowns(cooldowns)
+            pruned = self.store.prune_now()
             if pruned:
                 logger.info(f"{pruned} abgelaufene Cooldown(s) entfernt (passiv, 0 Quota).")
             return
 
-        # Aktives Proben (nur mit ROTATOR_PROBE=1): nur 403/auth-Keys testen,
-        # ob sie manuell repariert wurden. Daily/rate laufen ohnehin von selbst ab.
-        needs_check = [k for k, e in cooldowns.items() if e.get("kind") == "auth"]
+        # Aktives Proben (nur mit ROTATOR_PROBE=1): nur auth-gesperrte Keys testen,
+        # ob sie manuell repariert wurden. Daily/rate laufen von selbst ab.
+        self.store.prune_now()
+        needs_check = self.store.auth_locked_indices()
         if not needs_check:
-            self._save_cooldowns(cooldowns)
             return
 
         logger.info(f"Probe {len(needs_check)} auth-Key(s) auf Reaktivierung...")
-        changed = False
-        for idx_str in needs_check:
-            try:
-                idx = int(idx_str)
-                if not (0 <= idx < len(self.keys)):
-                    continue
-                actual_key = self.keys[idx]
-            except (ValueError, TypeError):
+        for idx in needs_check:
+            if not (0 <= idx < len(self.keys)):
                 continue
-
+            actual_key = self.keys[idx]
             res = self._verify_key(actual_key)
             tail = actual_key[-6:] if len(actual_key) > 6 else ''
             if res is True:
                 logger.info(f"✅ Key {idx} (...{tail}) wieder gesund.")
-                del cooldowns[idx_str]
-                changed = True
+                self.store.remove_key(idx)
             elif res == "FATAL":
-                cooldowns[idx_str] = {"until": now + 86400 * 30, "kind": "auth"}
-            # sonst: bleibt wie es ist
-
-        if changed:
-            self._save_cooldowns(cooldowns)
+                self.store.mark_key(idx, "auth", CooldownStore.AUTH_COOLDOWN)
+            # sonst: bleibt gesperrt
 
     def _verify_key(self, api_key):
         try:

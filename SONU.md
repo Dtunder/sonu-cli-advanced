@@ -79,3 +79,16 @@ Orchestrierung via: `C:\Users\user\.gemini\antigravity-ide\scratch\run_jules_mul
 - architect, brainstorm, code-review, cybernetic-thinking, debug-master, diagnose, explainer, hft-engineer, jules-expert, quant-hft, security-review, system-architect
 - Aktivieren: `/activate <name>` (injiziert Skill-Prompt ins System-Instruction)
 
+
+<!-- AUTO:SHARED_CONTEXT START - generiert aus 00_AI_INDEX.json, nicht editieren -->
+# SHARED CONTEXT (alle Agents)
+<!-- auto-generiert aus 00_AI_INDEX.json, Stand 2026-06-08T09:10:26; regen 2026-06-08 09:55. NICHT manuell editieren. -->
+
+5 aktive Projekte im Antigravity-Vault:
+
+- **Bewerbung_Tools** [active] - `C:\Users\user\.gemini\antigravity-ide\scratch` - 10_Projects/Bewerbung_Tools.md
+- **CRYPTO_HFT** [active] - `G:\Meine Ablage\Antigravity\CRYPTO_HFT_WORKSPACE` - 10_Projects/CRYPTO_HFT.md
+- **DeepMindMap** [active] - `G:\Meine Ablage\Antigravity\DesignGenius_AI\Mindmap\DeepMindMap` - 10_Projects/DeepMindMap.md
+- **Oekolopoly** [active] - `G:\Meine Ablage\Antigravity\Oekolopoly_Project` - 10_Projects/Oekolopoly.md
+- **QuantumCFO** [active] - `G:\Meine Ablage\Antigravity\QuantumCFO_Production` - 10_Projects/QuantumCFO.md
+<!-- AUTO:SHARED_CONTEXT END -->

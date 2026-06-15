@@ -63,3 +63,21 @@ test_scrubbing.py.disabled
 .worktrees/
 harness/
 bin/
+
+# Laufzeit-State (--resume)
+.sonu_last_task.json
+
+# Backups
+*.bak.*
+
+# Generierte Forschungs-Artefakte (Astro)
+ashtakavarga_sav_distribution.png
+shadbala_simulation.png
+recherche_ergebnisse/
+
+# Auto-generierte Hotfile-Maps (woechentlich von hotfile_maps.py ueberschrieben)
+MAIN_MAP.md
+SONU_CLIENT_MAP.md
+
+# Dieses Review
+WIP_REVIEW_2026_06_11.md
