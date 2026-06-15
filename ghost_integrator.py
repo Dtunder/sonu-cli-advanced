@@ -60,7 +60,7 @@ class GhostIntegrator:
 
         return True, "Audit OK."
 
-    def autonomous_repair(self, failure_log: str) -> bool:
+    def autonomous_repair(self, failure_log: str, original_requirement: str = None) -> bool:
         """Repariert: Formatter → LLM-Fix-Loop → Git-Rollback."""
         # Schritt 1: Formatierungsfehler → black anwenden
         if failure_log.startswith("LINTER_FAIL:"):
@@ -85,6 +85,20 @@ class GhostIntegrator:
                 logging.info("[Ghost] Tests grün nach Versuch %d.", attempt)
                 return True
             failure_log = new_log
+
+        # Judge: semantischer Check ob User-Anforderung erfuellt
+        if original_requirement and self._client:
+            try:
+                _judge_prompt = (
+                    f"Requirement: {original_requirement}\n\n"
+                    f"Code-Status: Lint=FAIL, Tests=FAIL nach {self.MAX_FIX_ATTEMPTS} Versuchen. "
+                    "Wurde die Anforderung inhaltlich erfuellt? Antworte NUR mit JA oder NEIN."
+                )
+                _judge = self._client.run_agent_turn(_judge_prompt, _HeadlessUI(), max_steps=1)
+                if "NEIN" in _judge.upper():
+                    logging.warning("[Ghost] Judge: Anforderung nicht erfuellt.")
+            except Exception:
+                pass
 
         # Schritt 3: Alle Versuche erschöpft → Rollback
         logging.error("[Ghost] Reparatur nach %d Versuchen fehlgeschlagen. Git-Rollback.", self.MAX_FIX_ATTEMPTS)

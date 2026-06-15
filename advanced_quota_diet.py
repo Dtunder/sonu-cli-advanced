@@ -63,8 +63,20 @@ class AdvancedQuotaDiet:
 
     def _get_connection(self):
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
-        conn.row_factory = sqlite3.Row
+        # Persistente thread-lokale Verbindung: spart Open/Close-Overhead pro Turn.
+        tl = getattr(self, "_tls", None)
+        if tl is None:
+            import threading
+            tl = self._tls = threading.local()
+        conn = getattr(tl, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self.db_path, timeout=15.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+            except Exception:
+                pass
+            tl.conn = conn
         return conn
 
     def _init_db(self):
@@ -86,36 +98,57 @@ class AdvancedQuotaDiet:
             """)
             conn.commit()
         finally:
-            conn.close()
+            pass  # persistente Verbindung, siehe _get_connection
 
     # --- 1. Smart Task-Tier Routing ---
     
     def route_task(self, user_input: str) -> str:
         """
-        Routes the task to the appropriate model tier (aktuelle 3.5-Generation).
-        - High Complexity: gemini-3.5-flash (starkes Reasoning, vernünftige Quota)
-        - Low Complexity: gemini-3.5-flash (schnell/günstig)
-        Override: ROUTE_FLOOR setzt das schwächste erlaubte Modell, sodass
-        einfache Tasks nicht unter das vom Nutzer gewünschte Niveau fallen.
+        Echtes Modell-Tiering ueber Env-Knobs (Defaults == altes Verhalten, kein Regress):
+          ROUTE_MODEL_SIMPLE   (default gemini-3.5-flash) -> kurze/triviale Tasks
+          ROUTE_MODEL_COMPLEX  (default gemini-3.5-flash) -> Reasoning/Refactor/lange Tasks
+          ROUTE_FLOOR          -> erzwingt Mindest-Modell (Override, hoechste Prio)
+        Setze z.B. ROUTE_MODEL_COMPLEX=gemini-3.5-pro fuer echte Differenzierung.
+        Klassifikation delegiert an SmartRouter (DRY - reicheres Signal als die alte
+        Inline-Regex; Fallback bleibt erhalten). Jede Entscheidung wird geloggt, damit
+        weekly_quota_report.py die reale Tier-Verteilung auswerten kann.
         """
-        complexity_signals = [
-            r'\b(refactor|architect|design|implement|complex|optimize)\b',
-            r'\b(architektur|entwurf|optimierung|komplex)\b',
-            r'```.*```' # Code blocks in input
-        ]
-
-        is_complex = any(re.search(sig, user_input, re.I) for sig in complexity_signals)
-        if len(user_input.split()) > 50:
-            is_complex = True
-
-        # Nutzer kann eine Untergrenze erzwingen (z.B. ROUTE_FLOOR=gemini-2.5-pro)
+        # Override hat hoechste Prioritaet
         floor = os.getenv("ROUTE_FLOOR", "").strip()
         if floor:
+            self._log_route("floor", floor, user_input)
             return floor
 
-        if is_complex:
-            return "gemini-3.5-flash"        # Tier 1: starkes Modell
-        return "gemini-3.5-flash"       # Tier 2: schnell & günstig
+        simple_model = os.getenv("ROUTE_MODEL_SIMPLE", "gemini-3.5-flash").strip()
+        complex_model = os.getenv("ROUTE_MODEL_COMPLEX", "gemini-3.5-flash").strip()
+
+        try:
+            from smart_router import SmartRouter
+            is_complex = SmartRouter().needs_moa(user_input)
+        except Exception:
+            # Fallback: alte Inline-Heuristik, falls SmartRouter nicht ladbar
+            sigs = [r'\b(refactor|architect|design|implement|complex|optimize)\b',
+                    r'\b(architektur|entwurf|optimierung|komplex)\b', r'```.*```']
+            is_complex = any(re.search(s, user_input, re.I) for s in sigs) or len(user_input.split()) > 50
+
+        tier = "complex" if is_complex else "simple"
+        model = complex_model if is_complex else simple_model
+        self._log_route(tier, model, user_input)
+        return model
+
+    def _log_route(self, tier: str, model: str, user_input: str):
+        """Routing-Entscheidung fuer den Weekly-Report anhaengen. Best-effort, wirft nie."""
+        try:
+            import csv
+            log = os.path.join(os.path.expanduser("~"), ".claude", "route_log.csv")
+            new = not os.path.exists(log)
+            with open(log, "a", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(["timestamp", "tier", "model", "input_chars"])
+                w.writerow([datetime.now().isoformat(timespec="seconds"), tier, model, len(user_input or "")])
+        except Exception:
+            pass
 
     # --- 2. Sliding-Window Context Compression ---
 
@@ -178,8 +211,18 @@ class AdvancedQuotaDiet:
                 ON CONFLICT(day) DO UPDATE SET total_tokens = total_tokens + ?
             """, (day, tokens, tokens))
             conn.commit()
+            # Cross-Agent Live-Budget mitschreiben (echte Token via _log_real_usage)
+            try:
+                import sys as _s, os as _o
+                _bg = _o.path.join(_o.path.expanduser("~"), ".claude", "tools")
+                if _bg not in _s.path:
+                    _s.path.insert(0, _bg)
+                import budget_guard as _bgm
+                _bgm.add(int(tokens))
+            except Exception:
+                pass
         finally:
-            conn.close()
+            pass  # persistente Verbindung, siehe _get_connection
 
     def get_budget_warning(self) -> Optional[str]:
         day = datetime.now().strftime("%Y-%m-%d")
@@ -193,7 +236,7 @@ class AdvancedQuotaDiet:
                 if usage > self.budget_limit * 0.7:
                     return f"WARNING: Day budget at {usage/self.budget_limit:.1%}"
         finally:
-            conn.close()
+            pass  # persistente Verbindung, siehe _get_connection
         return None
 
     # --- 5. Negative Semantic Cache ---
@@ -203,18 +246,29 @@ class AdvancedQuotaDiet:
         tokens = tokenize(prompt)
         if not tokens: return None
         tf = compute_tf(tokens)
-        
+
+        # Doc-TF memoisieren: der negative_cache wird pro Turn gescannt; ohne Memo
+        # wird jede gespeicherte Zeile jedes Mal neu tokenisiert+gewichtet (O(N*len)).
+        memo = getattr(self, "_neg_tf_memo", None)
+        if memo is None:
+            memo = self._neg_tf_memo = {}
+
         conn = self._get_connection()
         try:
             rows = conn.execute("SELECT prompt, reason FROM negative_cache").fetchall()
             for row in rows:
-                cached_tf = compute_tf(tokenize(row["prompt"]))
+                cp = row["prompt"]
+                cached_tf = memo.get(cp)
+                if cached_tf is None:
+                    cached_tf = compute_tf(tokenize(cp))
+                    if len(memo) < 1000:
+                        memo[cp] = cached_tf
                 sim = cosine_similarity(tf, cached_tf)
                 if sim >= self.negative_threshold:
                     logger.warning(f"[QuotaDiet] Negative Cache Hit (sim={sim:.2f}): {row['reason']}")
                     return row["reason"]
         finally:
-            conn.close()
+            pass  # persistente Verbindung, siehe _get_connection
         return None
 
     def mark_negative(self, prompt: str, reason: str):
@@ -225,7 +279,7 @@ class AdvancedQuotaDiet:
                          (prompt_hash, prompt, reason))
             conn.commit()
         finally:
-            conn.close()
+            pass  # persistente Verbindung, siehe _get_connection
 
 if __name__ == "__main__":
     # Self-test

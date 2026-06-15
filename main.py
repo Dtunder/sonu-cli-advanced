@@ -141,6 +141,8 @@ def _try_fallback_providers(user_input: str, ui, qe) -> str | None:
     FALLBACK_CHAIN = [
         ("openrouter", os.getenv("OPENROUTER_API_KEY"), "https://openrouter.ai/api/v1",   "deepseek/deepseek-v4-flash:free"),
         ("groq",       os.getenv("GROQ_API_KEY"),       "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+        # Ollama: kein API-Key, laeuft lokal (kein Internet noetig). Letzter Fallback.
+        ("ollama",     "ollama",                         "http://localhost:11434/v1",       os.getenv("OLLAMA_FALLBACK_MODEL", "llama3.2:3b")),
     ]
 
     for name, key, base_url, model in FALLBACK_CHAIN:
@@ -217,8 +219,6 @@ def main():
             table.add_row("Git Repository", "[green]✓[/green]", "Git installed")
         except Exception:
             table.add_row("Git Repository", "[red]✗[/red]", "Git missing")
-
-        ui.console.print(table)
         
         # 5. Client Test
         try:
@@ -233,6 +233,20 @@ def main():
             ui.show_error(f"Client test failed: {e}")
             sys.exit(1)
 
+        # 6. Ollama-Smoke-Test
+        try:
+            import urllib.request as _ur, json as _json
+            _req = _ur.Request("http://localhost:11434/api/tags", headers={"Accept": "application/json"})
+            with _ur.urlopen(_req, timeout=3) as _r:
+                _models = [m["name"] for m in _json.loads(_r.read()).get("models", [])]
+            _fb = os.getenv("OLLAMA_FALLBACK_MODEL", "llama3.2:3b")
+            _ok = any(_fb.split(":")[0] in m for m in _models)
+            table.add_row("Ollama Fallback", "[green]✓[/green]" if _ok else "[yellow]![/yellow]",
+                          f"{_fb} {'ready' if _ok else 'nicht gepullt'} | {len(_models)} Modelle lokal")
+        except Exception as _oe:
+            table.add_row("Ollama Fallback", "[dim]–[/dim]", f"Offline ({_oe})")
+        ui.console.print(table)
+
         sys.exit(0)
 
     # Instanz-ID via Startargument: --instance 3 (oder -i 3 / --instance-id 3)
@@ -244,6 +258,48 @@ def main():
             os.environ["SONU_INSTANCE_ID"] = instance_id
             break
 
+    # --resume: letzten gespeicherten Task wiederholen
+    if any(arg == "--resume" for arg in sys.argv):
+        import json as _json, os as _os
+        _last = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".sonu_last_task.json")
+        if _os.path.exists(_last):
+            try:
+                _lt = _json.load(open(_last, encoding="utf-8"))
+                sys.argv += ["--task", _lt["task"]]
+                ui.show_info(f"[cyan]Resume: {_lt['task'][:80]}[/cyan] (Step ~{_lt.get('step', '?')})")
+            except Exception as _re:
+                ui.show_error(f"--resume fehlgeschlagen: {_re}")
+        else:
+            ui.show_error("Kein gespeicherter Task (.sonu_last_task.json nicht gefunden).")
+
+    # --dry-run: Task analysieren, Tool-Sequenz schaetzen, OHNE Ausfuehren
+    if any(arg == "--dry-run" for arg in sys.argv):
+        import os as _os
+        _task_idx = next((i+1 for i,a in enumerate(sys.argv) if a in ("--task","-t","-p","--prompt")), None)
+        _dry_task = sys.argv[_task_idx] if _task_idx and _task_idx < len(sys.argv) else None
+        if not _dry_task:
+            ui.show_error("--dry-run benoetigt --task 'aufgabe'")
+            sys.exit(1)
+        _kw_tools = {
+            "lese": "Read", "lies": "Read", "oeffne": "Read",
+            "schreibe": "Write", "erstelle": "Write", "neue datei": "Write",
+            "edit": "Edit", "aender": "Edit", "modifiz": "Edit",
+            "suche": "Grep", "grep": "Grep", "finde": "Glob",
+            "fuehre aus": "Bash", "run": "Bash", "install": "Bash",
+            "commit": "Bash(git commit)", "push": "Bash(git push)",
+        }
+        _tl = _dry_task.lower()
+        _predicted = [v for k,v in _kw_tools.items() if k in _tl]
+        _predicted = list(dict.fromkeys(_predicted)) or ["Read", "Edit"]  # dedupe
+        _base_tok = len(_dry_task) // 4
+        _est_tok = _base_tok * (3 + len(_predicted))
+        ui.show_info(f"[bold yellow]DRY-RUN:[/bold yellow] {_dry_task[:100]}")
+        ui.show_info(f"  Voraussichtliche Tools: {' → '.join(_predicted)}")
+        ui.show_info(f"  Geschaetzte Schritte:   ~{len(_predicted)+2}")
+        ui.show_info(f"  Token-Forecast:         ~{_est_tok//1000}k")
+        ui.show_info(f"  [dim]Kein LLM-Call. Starte ohne --dry-run zum Ausfuehren.[/dim]")
+        sys.exit(0)
+
     # Headless Task-Mode via Startargument: --task "aufgabe" (oder -t/-p/--prompt "aufgabe")
     task_description = None
     for i, arg in enumerate(sys.argv):
@@ -253,6 +309,27 @@ def main():
 
     if not task_description:
         ui.show_welcome()
+        # Preflight: Key-Pool + Ollama kurz prüfen
+        try:
+            import os as _pos
+            from dotenv import load_dotenv as _pld
+            _sc = __import__("sonu_client")
+            _pf_base = _pos.path.dirname(_pos.path.abspath(_sc.__file__))
+            _pld(_pos.path.join(_pf_base, ".env"), override=True)
+            _pf_client = _sc.SonuClient.__new__(_sc.SonuClient)
+            _pf_keys = _pf_client._load_keys(_pf_base)
+            _pf_client._pool = _sc.KeyPool(_pf_keys, _pos.path.join(_pf_base, "logs", "keys_cooldown.json"))
+            _avail = _pf_client._pool.available_count()
+            _total = _pf_client._pool.count()
+            try:
+                import urllib.request as _pur
+                _pur.urlopen("http://localhost:11434/api/tags", timeout=1).close()
+                _ollama_s = "✓"
+            except Exception:
+                _ollama_s = "–"
+            ui.show_info(f"[dim]Keys: {_avail}/{_total} verfügbar | Ollama: {_ollama_s}[/dim]")
+        except Exception:
+            pass
 
     # YOLO-Mode via Startargument: .\sonu.bat --yolo  (oder -y)
     if task_description or any(arg in ("--yolo", "-y") for arg in sys.argv[1:]):
@@ -303,10 +380,19 @@ def main():
             pass
 
     if task_description:
+        from sonu_client import QuotaExhaustedException as _QEx
         try:
             response = client.run_agent_turn(task_description, ui)
             ui.display_response(response)
             sys.exit(0)
+        except _QEx as qe:
+            # Headless darf bei Gemini-Erschoepfung nicht hart sterben -> Provider-Fallback
+            response = _try_fallback_providers(task_description, ui, qe)
+            if response is not None:
+                ui.display_response(response)
+                sys.exit(0)
+            ui.show_error("Alle Provider erschoepft (Gemini-Pool + Fallbacks).")
+            sys.exit(1)
         except Exception as e:
             ui.show_error(f"Fehler bei der autonomen Ausführung: {str(e)}")
             sys.exit(1)
