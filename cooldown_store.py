@@ -32,6 +32,11 @@ import tempfile
 
 FORMAT_VERSION = 2
 
+# Health-Score: EWMA ueber Call-Ausgaenge (1.0=ok, 0.0=fehler). Neutral-Start 1.0,
+# alpha=0.3 -> ein Fehler drueckt sofort spuerbar, Erholung ueber mehrere ok-Calls.
+HEALTH_ALPHA = 0.3
+HEALTH_NEUTRAL = 1.0
+
 # Advisory-Lock: kurzes Halten (nur read-modify-write), darum aggressives Retry.
 _LOCK_RETRIES = 100
 _LOCK_SLEEP = 0.02
@@ -129,6 +134,15 @@ def _cell_key(fp: str, model: str) -> str:
     return f"{fp}|{model}"
 
 
+def _pt_today() -> str:
+    """Datum in Pacific Time (UTC-8, ohne DST-Feinheit) als YYYYMMDD.
+
+    Gemini-Tagesquota resettet ~Mitternacht PT; fuer die Headroom-Heuristik
+    (calls-pro-Tag) reicht ein grober PT-Tagesstempel ohne Sommerzeit-Logik.
+    """
+    return time.strftime("%Y%m%d", time.gmtime(time.time() - 8 * 3600))
+
+
 class CooldownStore:
     """Fingerprint-basierter, prozess-sicherer Cooldown-Speicher.
 
@@ -145,7 +159,7 @@ class CooldownStore:
         self.keys = list(keys)
         self.fps = [key_fp(k) for k in self.keys]
         self._fp_to_idx = {fp: i for i, fp in enumerate(self.fps)}
-        self._snap = {"v": FORMAT_VERSION, "keys": {}, "cells": {}}
+        self._snap = {"v": FORMAT_VERSION, "keys": {}, "cells": {}, "health": {}}
         self.refresh()
 
     # -- Low-Level I/O ------------------------------------------------------
@@ -164,12 +178,13 @@ class CooldownStore:
         aktuellen Key-Menge aufloesbar ist; nicht aufloesbare Eintraege werden
         verworfen - sie sind ohnehin mehrdeutig)."""
         if not isinstance(d, dict):
-            return {"v": FORMAT_VERSION, "keys": {}, "cells": {}}
-        if "keys" in d or "cells" in d:
+            return {"v": FORMAT_VERSION, "keys": {}, "cells": {}, "health": {}}
+        if "keys" in d or "cells" in d or "health" in d:
             return {
                 "v": FORMAT_VERSION,
                 "keys": dict(d.get("keys") or {}),
                 "cells": dict(d.get("cells") or {}),
+                "health": dict(d.get("health") or {}),
             }
         # Legacy-Index-Format -> per-Key uebersetzen.
         keys_map = {}
@@ -182,7 +197,7 @@ class CooldownStore:
                 continue
             if 0 <= idx < len(self.fps):
                 keys_map[self.fps[idx]] = v
-        return {"v": FORMAT_VERSION, "keys": keys_map, "cells": {}}
+        return {"v": FORMAT_VERSION, "keys": keys_map, "cells": {}, "health": {}}
 
     @staticmethod
     def _prune(d):
@@ -244,6 +259,24 @@ class CooldownStore:
             return False
         return time.time() > e.get("until", 0)
 
+    # -- Public: Health/Quota-Headroom (Reads aus Snapshot) ----------------
+
+    def _health_entry(self, idx: int, model: str):
+        fp = self._fp(idx)
+        return self._snap.get("health", {}).get(_cell_key(fp, model)) if fp else None
+
+    def cell_health(self, idx: int, model: str) -> float:
+        """EWMA-Gesundheit der Zelle (key,model) in [0,1]. Default 1.0 (neutral)."""
+        e = self._health_entry(idx, model)
+        return float(e.get("ewma", HEALTH_NEUTRAL)) if e else HEALTH_NEUTRAL
+
+    def cell_calls_today(self, idx: int, model: str) -> int:
+        """Anzahl heute (PT) ueber diese Zelle abgesetzter Calls. 0 wenn neuer Tag."""
+        e = self._health_entry(idx, model)
+        if not e or e.get("day") != _pt_today():
+            return 0
+        return int(e.get("calls", 0))
+
     # -- Public: Writes (merge-on-write unter Lock) ------------------------
 
     def _mutate(self, fn):
@@ -284,8 +317,39 @@ class CooldownStore:
                 d["cells"].pop(ck, None)
         self._mutate(_rm)
 
+    def record_outcome(self, idx: int, model: str, ok: bool, count_call: bool = True):
+        """Aktualisiert EWMA-Health + Tages-Call-Zaehler der Zelle (key,model).
+
+        ok=True nach erfolgreichem Send, ok=False bei rate/daily/server-Fehler.
+        Idempotent gegen Prune (eigene health-Sektion, nicht zeitbasiert geprunt).
+        """
+        fp = self._fp(idx)
+        if not fp:
+            return
+        hk = _cell_key(fp, model)
+        today = _pt_today()
+
+        def _upd(d):
+            h = d.setdefault("health", {})
+            e = h.get(hk) or {}
+            ewma = e.get("ewma", HEALTH_NEUTRAL)
+            ewma = HEALTH_ALPHA * (1.0 if ok else 0.0) + (1.0 - HEALTH_ALPHA) * ewma
+            if e.get("day") != today:  # neuer PT-Tag -> Zaehler resetten
+                calls = ok_n = fail_n = 0
+            else:
+                calls, ok_n, fail_n = e.get("calls", 0), e.get("ok", 0), e.get("fail", 0)
+            if count_call:
+                calls += 1
+            ok_n += 1 if ok else 0
+            fail_n += 0 if ok else 1
+            h[hk] = {"ewma": round(ewma, 4), "calls": calls,
+                     "day": today, "ok": ok_n, "fail": fail_n}
+
+        self._mutate(_upd)
+
     def clear(self):
-        self._mutate(lambda d: (d["keys"].clear(), d["cells"].clear()))
+        self._mutate(lambda d: (d["keys"].clear(), d["cells"].clear(),
+                                d.get("health", {}).clear()))
 
     def prune_now(self) -> int:
         """Abgelaufene Eintraege von der Platte entfernen (passiver Daemon-Pruner).

@@ -53,9 +53,9 @@ class MemoryManager:
         context = []
 
         for level, label, path in [
-            (1, "GLOBAL", self.global_path),
-            (2, "MACHINE", self.private_path),
-            (3, "PROJECT", self.project_path),
+            (1, "GLOBAL MEMORY", self.global_path),
+            (2, "PRIVATE MACHINE MEMORY", self.private_path),
+            (3, "PROJECT MEMORY", self.project_path),
         ]:
             if os.path.exists(path):
                 try:

@@ -1,7 +1,5 @@
 
-# Task-Type Routing
 import time
-import random
 
 class AdaptiveProviderRouter:
     def __init__(self, providers: list[dict]):
@@ -27,8 +25,6 @@ class AdaptiveProviderRouter:
         if not self.providers:
             return {"name": "fallback_provider", "status": "unavailable"}
 
-        # Einfache Logik: Wähle zufällig einen Provider, simuliere Latenz
-        # Später: Berücksichtigung von Echtzeit-Latenz, Quota, Kosten, Performance
         eligible_providers = [p for p in self.providers if p.get('status', 'available') == 'available']
         if not eligible_providers:
             return {"name": "fallback_provider", "status": "unavailable"}
@@ -42,13 +38,13 @@ class AdaptiveProviderRouter:
             if exec_providers:
                 eligible_providers = exec_providers
 
-        # Für den Anfang: Zufällige Auswahl, später gewichtet nach Metriken
-        best_provider = random.choice(eligible_providers)
-        
-        # Simulierte Latenz-Aktualisierung (Platzhalter)
-        best_provider['last_latency'] = random.randint(50, 500) # ms
+        # Deterministische, kosten-optimale Auswahl (ersetzt random.choice):
+        # guenstigster Token-Preis, Tie-Break Latenz, dann Name -> reproduzierbar.
+        best_provider = min(
+            eligible_providers,
+            key=lambda p: (p.get('cost_per_token', 1.0), p.get('latency', 10**9), p.get('name', '')),
+        )
         best_provider['last_check'] = time.time()
-
         return best_provider
 
 # Beispiel-Nutzung (nicht Teil der Datei, nur zur Demonstration)

@@ -198,16 +198,54 @@ class RedundancyManager:
         
         raise Exception(f"Alle versuchten Provider {providers_list} sind fehlgeschlagen! Letzter Fehler: {last_exception}")
 
+    @staticmethod
+    def _verify_python(path: str) -> Tuple[bool, Optional[str]]:
+        """Verify-after-Edit: kompiliert die Datei. (True, None) bei Erfolg,
+        (False, Grund) wenn der Edit ungueltiges Python hinterlassen hat."""
+        try:
+            with open(path, 'r', encoding='utf-8', errors='replace') as f:
+                src = f.read()
+            compile(src, path, 'exec')
+            return True, None
+        except SyntaxError as e:
+            return False, f"SyntaxError L{e.lineno}: {e.msg}"
+        except Exception as e:
+            return False, f"{type(e).__name__}: {e}"
+
     def execute_edit(self, path: str, old_string: str, new_string: str) -> Tuple[bool, str]:
         """Führt einen Code-Edit über die mechatronische Redundanz-Hierarchie aus."""
+        # Verify-after-Edit-Gate: Snapshot fuer Revert, falls ein Pfad "Erfolg"
+        # meldet, aber kaputtes Python hinterlaesst (PrimaryStringPath validiert
+        # das Ergebnis nicht selbst).
+        is_py = path.endswith('.py')
+        original = None
+        if is_py and os.path.exists(path):
+            try:
+                with open(path, 'r', encoding='utf-8', errors='replace') as f:
+                    original = f.read()
+            except Exception:
+                original = None
+
         errors = []
         for idx, exec_path in enumerate(self.edit_paths):
             success, msg = exec_path.execute(path, old_string, new_string)
             if success:
+                if is_py:
+                    ok_verify, verr = self._verify_python(path)
+                    if not ok_verify:
+                        # Edit angewandt, aber Ergebnis kompiliert nicht -> zuruecksetzen.
+                        if original is not None:
+                            try:
+                                with open(path, 'w', encoding='utf-8') as f:
+                                    f.write(original)
+                            except Exception as e:
+                                return False, f"Verify-Gate: ungueltiges Python ({verr}), Revert fehlgeschlagen: {e}"
+                        errors.append(f"Pfad {idx} ({exec_path.__class__.__name__}): angewandt, aber Verify fehlgeschlagen -> revertiert ({verr})")
+                        continue
                 self.logger.info(f"[RedundancyManager] Edit-Pfad {idx} ({exec_path.__class__.__name__}) erfolgreich: {msg}")
                 return True, f"Erfolg ueber Pfad {idx} ({exec_path.__class__.__name__}): {msg}"
             errors.append(f"Pfad {idx} ({exec_path.__class__.__name__}): {msg}")
-        
+
         combined_err = " | ".join(errors)
         return False, f"Alle Redundanzpfade fehlgeschlagen! Details: {combined_err}"
 

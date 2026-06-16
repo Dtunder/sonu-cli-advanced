@@ -138,8 +138,16 @@ def _try_fallback_providers(user_input: str, ui, qe) -> str | None:
     import os
     from openai import OpenAI
 
+    # OpenRouter-Free-Modelle sind stark, aber stark rate-limited (429). Daher MEHRERE
+    # gueltige Free-IDs hintereinander, damit ein 429 nicht sofort auf das schwache
+    # Ollama-3B durchfaellt (= Hauptursache fuer "schlechte Antwortqualitaet" wenn
+    # Gemini limitiert ist). IDs am 2026-06-16 live gegen /api/v1/models verifiziert;
+    # das alte "deepseek/deepseek-v4-flash:free" gab 404 (nicht mehr gratis).
+    _or = os.getenv("OPENROUTER_API_KEY")
     FALLBACK_CHAIN = [
-        ("openrouter", os.getenv("OPENROUTER_API_KEY"), "https://openrouter.ai/api/v1",   "deepseek/deepseek-v4-flash:free"),
+        ("openrouter", _or, "https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct:free"),
+        ("openrouter", _or, "https://openrouter.ai/api/v1", "qwen/qwen3-next-80b-a3b-instruct:free"),
+        ("openrouter", _or, "https://openrouter.ai/api/v1", "qwen/qwen3-coder:free"),
         ("groq",       os.getenv("GROQ_API_KEY"),       "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
         # Ollama: kein API-Key, laeuft lokal (kein Internet noetig). Letzter Fallback.
         ("ollama",     "ollama",                         "http://localhost:11434/v1",       os.getenv("OLLAMA_FALLBACK_MODEL", "llama3.2:3b")),

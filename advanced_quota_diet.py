@@ -122,6 +122,17 @@ class AdvancedQuotaDiet:
         simple_model = os.getenv("ROUTE_MODEL_SIMPLE", "gemini-3.5-flash").strip()
         complex_model = os.getenv("ROUTE_MODEL_COMPLEX", "gemini-3.5-flash").strip()
 
+        # Cross-Agent-Budget-Drossel: ist das GETEILTE Tagesbudget (Claude+Sonu+
+        # Antigravity, budget_guard) kritisch/over, erzwinge das billigste Modell
+        # statt teuer zu routen -- spiegelt Claudes Auto-Router. Gated via
+        # SONU_BUDGET_AWARE (default an); ROUTE_FLOOR oben bleibt hoechste Prio.
+        if os.getenv("SONU_BUDGET_AWARE", "1") != "0":
+            status = self._budget_status()
+            if status in ("over", "critical"):
+                cheap = (os.getenv("SONU_BUDGET_FLOOR_MODEL", "").strip() or simple_model)
+                self._log_route(f"budget_{status}", cheap, user_input)
+                return cheap
+
         try:
             from smart_router import SmartRouter
             is_complex = SmartRouter().needs_moa(user_input)
@@ -135,6 +146,18 @@ class AdvancedQuotaDiet:
         model = complex_model if is_complex else simple_model
         self._log_route(tier, model, user_input)
         return model
+
+    def _budget_status(self) -> str:
+        """Status des geteilten Cross-Agent-Budgets: ok|warn|critical|over (best-effort, wirft nie)."""
+        try:
+            import sys as _s, os as _o
+            _bg = _o.path.join(_o.path.expanduser("~"), ".claude", "tools")
+            if _bg not in _s.path:
+                _s.path.insert(0, _bg)
+            import budget_guard as _bgm
+            return _bgm.check().get("status", "ok")
+        except Exception:
+            return "ok"
 
     def _log_route(self, tier: str, model: str, user_input: str):
         """Routing-Entscheidung fuer den Weekly-Report anhaengen. Best-effort, wirft nie."""

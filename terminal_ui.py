@@ -17,6 +17,8 @@ _TOOL_ICONS = {
     "ask_user": "❓",
     "update_topic": "📖",
     "delegate_to_subagent": "🤖",
+    "git_log": "📜",
+    "get_git_log": "📜",
 }
 
 

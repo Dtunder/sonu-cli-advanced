@@ -189,11 +189,19 @@ class KeyPool:
         return False
 
     def pick_first_available(self) -> bool:
-        """Setzt _active auf den ersten verfuegbaren Key statt blind auf 0.
-        Verhindert, dass jeder frische Prozess den ersten Call an einen Key im
-        Cooldown verschwendet (Thundering Herd auf Key 0)."""
+        """Setzt _active auf einen verfuegbaren Key. Startet den Scan an einem
+        prozess-abhaengigen Offset (pid % n) statt immer bei 0 -> verteilt die
+        RPM-Last ueber alle Keys und vermeidet echten Thundering-Herd auf Key 0,
+        wenn mehrere Sonu-Prozesse/Daemons gleichzeitig starten. Spart Quota
+        (weniger 429 = weniger Key-Rotation/Fallbacks)."""
         self._store.refresh()
-        for i in range(len(self.keys)):
+        n = len(self.keys)
+        if n == 0:
+            self._active = 0
+            return False
+        start = os.getpid() % n
+        for off in range(n):
+            i = (start + off) % n
             if self.is_available(i):
                 self._active = i
                 return True
@@ -283,18 +291,52 @@ class ModelKeyPool:
     def mark_cell_daily_exhausted(self, key_idx: int):
         self._store.mark_cell(key_idx, self._model, "daily", _seconds_until_pt_midnight())
 
+    # -- Health/Quota-Tracking (best-effort, darf den Agent-Loop nie brechen) --
+
+    def record_success(self, key_idx: int):
+        try:
+            self._store.record_outcome(key_idx, self._model, True)
+        except Exception:
+            pass
+
+    def record_failure(self, key_idx: int, kind: str = "rate"):
+        try:
+            # auth = Key kaputt (eigener 30d-Cooldown), nicht als Health-Signal werten
+            if kind != "auth":
+                self._store.record_outcome(key_idx, self._model, False)
+        except Exception:
+            pass
+
+    def cell_health(self, key_idx: int, model: str | None = None) -> float:
+        return self._store.cell_health(key_idx, model or self._model)
+
     def find_best_cell(self) -> tuple[int, str] | None:
         """
-        Findet den ersten verfügbaren (key_index, model) in MODEL_FALLBACK-Reihenfolge.
-        Priorisiert das aktuelle Modell, dann Fallbacks.
+        Findet die beste verfügbare (key_index, model)-Zelle.
+
+        Modell-Praeferenz bleibt primaer (aktuelles Modell zuerst, dann
+        MODEL_FALLBACK). Innerhalb eines Modells waehlt der Smart-Rotate-Pfad
+        (SONU_SMART_ROTATE != "0") den Key mit der besten Health (EWMA) und dem
+        groessten Tages-Headroom (wenigste calls_today) statt blind den ersten
+        Index. So meiden wir degradierende Keys vor dem 429 und verteilen die
+        Tagesquota -> weniger Fehl-Calls, weniger Rotation. Fallback bei
+        deaktiviertem Smart-Rotate oder fehlenden Health-Daten: erster
+        verfuegbarer (altes Verhalten).
         Gibt (key_index, model) zurück oder None wenn alles erschöpft.
         """
         self._store.refresh()
         models_to_try = [self._model] + [m for m in self.MODEL_FALLBACK if m != self._model]
+        smart = os.getenv("SONU_SMART_ROTATE", "1") != "0"
         for model in models_to_try:
-            for ki in range(self._base.count()):
-                if self._base.is_available(ki) and self.is_cell_available(ki, model):
-                    return ki, model
+            cands = [ki for ki in range(self._base.count())
+                     if self._base.is_available(ki) and self.is_cell_available(ki, model)]
+            if not cands:
+                continue
+            if smart:
+                # health desc, dann calls_today asc, dann Index asc (stabil)
+                cands.sort(key=lambda ki: (-self._store.cell_health(ki, model),
+                                           self._store.cell_calls_today(ki, model), ki))
+            return cands[0], model
         return None
 
     def available_cells(self) -> int:
@@ -396,6 +438,19 @@ class SonuClient:
         self._process_mgr = None
         self._skills_mgr = None
         self._plan_mode = None
+        self._memory_mgr = None
+        self._storage_mgr = None
+        self._living_docs = None
+        self._health_monitor = None
+        self._predictive = None
+        self._redundancy_mgr = None
+        self._ghost = None
+        self._swarm = None
+        self._personality = None
+        self._temporal_mem = None
+        self._router = None
+        self._todo_mgr = None
+        self._orchestrator = None
 
         # YOLO-Modus
         self._yolo = False
@@ -403,6 +458,14 @@ class SonuClient:
         self._last_streamed = False
         # Feature 16: tool call counter
         self._tool_call_count: int = 0
+        # Antwortqualitaet: _temperature wurde nie initialisiert -> Generation lief faktisch
+        # auf dem getattr-Default 0.0 (waehrend main.py 0.7 annahm). Temp 0.0 macht
+        # flash-Antworten flach/repetitiv und beguenstigt Loops. 0.3 = reichere Antworten
+        # bei weiter zuverlaessigen Tool-Calls; via SONU_TEMPERATURE ueberschreibbar (0.0 = alt).
+        try:
+            self._temperature = float(os.getenv("SONU_TEMPERATURE", "0.3"))
+        except (TypeError, ValueError):
+            self._temperature = 0.3
         # Simple LRU response cache: hash(query) -> response text (max 64 entries)
         self._response_cache: dict = {}
         self._cache_order: list = []
@@ -489,6 +552,105 @@ class SonuClient:
             from skills_manager import SkillsManager
             self._skills_mgr = SkillsManager()
         return self._skills_mgr
+
+    @property
+    def memory_mgr(self):
+        if self._memory_mgr is None:
+            from memory_manager import MemoryManager
+            self._memory_mgr = MemoryManager()
+        return self._memory_mgr
+
+    @property
+    def storage_mgr(self):
+        if self._storage_mgr is None:
+            from storage import StorageManager
+            self._storage_mgr = StorageManager()
+        return self._storage_mgr
+
+    @property
+    def living_docs(self):
+        if self._living_docs is None:
+            from living_docs import LivingDocs
+            self._living_docs = LivingDocs()
+        return self._living_docs
+
+    @property
+    def health_monitor(self):
+        if self._health_monitor is None:
+            from health_monitor import HealthMonitor
+            self._health_monitor = HealthMonitor(
+                process_manager=self.process_mgr,
+                memory_manager=self.memory_mgr,
+            )
+            self._health_monitor.start()
+        return self._health_monitor
+
+    @property
+    def predictive(self):
+        if self._predictive is None:
+            from predictive_debugger import PredictiveDebugger
+            # HealthMonitor muss für log_path existieren
+            self._predictive = PredictiveDebugger(log_path=self.health_monitor.log_path)
+        return self._predictive
+
+    @property
+    def redundancy_mgr(self):
+        if self._redundancy_mgr is None:
+            from redundancy_manager import RedundancyManager
+            self._redundancy_mgr = RedundancyManager(self)
+        return self._redundancy_mgr
+
+    @property
+    def ghost(self):
+        if self._ghost is None:
+            from ghost_integrator import GhostIntegrator
+            self._ghost = GhostIntegrator(
+                repo_path=os.path.dirname(os.path.abspath(__file__)),
+            )
+            self._ghost.inject_client(self)
+        return self._ghost
+
+    @property
+    def swarm(self):
+        if self._swarm is None:
+            from swarm_consensus import SwarmConsensus
+            self._swarm = SwarmConsensus(self)
+        return self._swarm
+
+    @property
+    def personality(self):
+        if self._personality is None:
+            from personality_engine import PersonalityEngine
+            self._personality = PersonalityEngine()
+        return self._personality
+
+    @property
+    def temporal_mem(self):
+        if self._temporal_mem is None:
+            from temporal_memory import TemporalMemory
+            self._temporal_mem = TemporalMemory()
+        return self._temporal_mem
+
+    @property
+    def router(self):
+        if self._router is None:
+            from smart_router import SmartRouter
+            self._router = SmartRouter()
+        return self._router
+
+    @property
+    def todo_mgr(self):
+        if self._todo_mgr is None:
+            from todo_manager import TodoManager
+            self._todo_mgr = TodoManager()
+        return self._todo_mgr
+
+    @property
+    def orchestrator(self):
+        if self._orchestrator is None:
+            from agents_swarm.orchestrator import SwarmOrchestrator
+            self._orchestrator = SwarmOrchestrator()
+        return self._orchestrator
 
     @property
     def plan_mode(self):
@@ -603,8 +765,13 @@ class SonuClient:
         # Smart Convergence: misst Fortschritt (Stopword / Result-Stagnation /
         # Call-Oszillation) statt nur exakte Duplikate. Fenster-basiert, daher
         # Re-Read nach Write wieder erlaubt. max_steps bleibt unten Hard-Ceiling.
-        from convergence_detector import ConvergenceDetector
-        _conv_det = ConvergenceDetector(window=3, max_repeats=2)
+        _conv_det = None
+        try:
+            from convergence_detector import ConvergenceDetector
+            _conv_det = ConvergenceDetector(window=3, max_repeats=2)
+        except (ImportError, Exception):
+            # Fallback if convergence_detector is missing or broken
+            pass
 
         # Loop-Guard (additiv): Warn-Direktive bei 2. identischem Call in Folge,
         # Abbruch bei 3 identischen in den letzten 5. Env-Flag SONU_LOOP_GUARD
@@ -840,7 +1007,98 @@ class SonuClient:
             self._last_streamed = True
         return final
 
+    def active_key_num_str(self) -> str:
+        """Gibt RPM-Auslastung des aktiven Keys als String zurück (für UI)."""
+        # Falls _pool_rpm existiert, sonst 0
+        try:
+            rpm = self._pool._store.get_rpm(self._pool.active_index())
+        except Exception:
+            rpm = 0
+        return f"{rpm}rpm"
+
+    def set_provider(self, name):
+        """Wechselt den LLM-Provider (Gemini, Groq, etc.)."""
+        # Hier müssten die Provider-Infos geladen werden
+        # Für jetzt: nur gemini robust unterstützt
+        if name != "gemini":
+            # Versuche Provider-Modul
+            try:
+                import providers
+                prov_info = providers.get_provider(name)
+                if not prov_info:
+                    return False, f"Unbekannter Provider: {name}"
+                # ... Integration mit anderen Providern hier ...
+                return False, f"Provider {name} wird in dieser Version noch nicht voll unterstützt."
+            except Exception:
+                return False, f"Provider {name} nicht verfügbar."
+        
+        self.provider = "gemini"
+        return True, "Provider gewechselt zu gemini."
+
+    def _rebuild_preserving_history(self):
+        """Baut den Chat neu auf und behält die History bei (z.B. nach Skill-Wechsel)."""
+        hist = self.get_history()
+        self.reset_chat(history=hist)
+
+    def set_skill(self, name):
+        """Aktiviert/deaktiviert einen Skill und baut den Prompt neu auf."""
+        if name in (None, "", "none", "clear", "off", "aus", "deactivate"):
+            self.skills_mgr.deactivate_skill()
+            self._rebuild_preserving_history()
+            return True, "Skill deaktiviert. Zurueck zum Baseline-Modus."
+        try:
+            self.skills_mgr.activate_skill(name)
+            self._rebuild_preserving_history()
+            return True, f"Skill '{name}' aktiviert."
+        except Exception as e:
+            avail = ", ".join(self.skills_mgr.list_skills()) or "(keine)"
+            return False, f"Skill '{name}' nicht gefunden. Verfuegbar: {avail}"
+
+    def _skill_tool(self):
+        """Zusatz-Tool, mit dem der Agent selbst ein Skill-Profil aktivieren kann."""
+        names = self.skills_mgr.list_skills()
+        desc = (
+            "Aktiviert ein Experten-Skill-Profil, das deinen Fokus, deine Methodik und deinen Ton umstellt. "
+            "Mit name='off' deaktivierst du das aktive Skill. Verfuegbare Skills: "
+            + (", ".join(names) if names else "(keine)")
+        )
+        return types.Tool(function_declarations=[types.FunctionDeclaration(
+            name="activate_skill",
+            description=desc,
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={"name": types.Schema(type=types.Type.STRING, description="Name des zu aktivierenden Skills, oder 'off' zum Deaktivieren.")},
+                required=["name"],
+            ),
+        )])
+
     # -- Chat-Verwaltung --
+
+    def _get_git_context(self) -> str:
+        """Gibt aktuellen Git-Kontext zurück: Branch, staged/unstaged changes, letzte Commits."""
+        try:
+            import subprocess
+            def _git(cmd):
+                r = subprocess.run(["git"] + cmd, capture_output=True, text=True, timeout=5,
+                                   cwd=os.getcwd())
+                return r.stdout.strip() if r.returncode == 0 else ""
+
+            branch = _git(["rev-parse", "--abbrev-ref", "HEAD"])
+            if not branch:
+                return ""
+            # Nur getrackte Änderungen, keine untracked Files (kann hunderte sein)
+            status = _git(["status", "--short", "--untracked-files=no"])
+            log = _git(["log", "--oneline", "-3"])
+
+            parts = [f"Branch: {branch}"]
+            if status:
+                lines = status.splitlines()[:15]
+                parts.append("Geändert:\n" + "\n".join(lines))
+            if log:
+                parts.append(f"Letzte Commits:\n{log}")
+            return "\n".join(parts)
+        except Exception:
+            return ""
 
     def reset_chat(self, history=None, user_query: str = ""):
         """Startet einen neuen Chat (z.B. nach /clear)."""
@@ -852,7 +1110,31 @@ class SonuClient:
         if user_query:
             active_instruction = prune_system_instruction(SYSTEM_INSTRUCTION, user_query)
 
-        # Aktiven Skill ins System-Prompt injizieren
+        # 1. 4-Level Gedaechtnis abrufen
+        try:
+            mem_context = self.memory_mgr.load_memory(os.getcwd())
+            if mem_context:
+                active_instruction += f"\n\n=== ERMITTELTER SYSTEMKONTEXT (4-EBENEN-GEDÄCHTNIS) ===\n{mem_context}"
+        except Exception:
+            pass
+
+        # 2. Git-Kontext
+        try:
+            git_context = self._get_git_context()
+            if git_context:
+                active_instruction += f"\n\n=== GIT WORKSPACE ===\n{git_context}"
+        except Exception:
+            pass
+
+        # 3. Todo-Liste
+        try:
+            todo_context = self.todo_mgr.format_for_prompt()
+            if todo_context:
+                active_instruction += f"\n\n{todo_context}"
+        except Exception:
+            pass
+
+        # 4. Aktiven Skill ins System-Prompt injizieren
         try:
             skill_name = self.skills_mgr.active_skill
             if skill_name:
@@ -862,7 +1144,7 @@ class SonuClient:
         except Exception:
             pass
 
-        # Feature 4: inject pinned note if present
+        # 5. Feature 4: inject pinned note if present
         try:
             import os as _pin_os
             _pin_path = _pin_os.path.expanduser("~/.sonu/pin.txt")
@@ -880,8 +1162,18 @@ class SonuClient:
         except Exception:
             pass
 
+        # Plan-Mode Addon
+        try:
+            if self.plan_mode.active:
+                active_instruction += f"\n\n{self.plan_mode.get_system_addon()}"
+        except Exception:
+            pass
+
         _use_tools = getattr(self, '_tools_enabled', True)
         _tool_objs = [_tools.get_tool_object()] if _use_tools else []
+
+        # Skill-Tool hinzufügen
+        _tool_objs.append(self._skill_tool())
 
         # Opt-in: Gemini Context-Caching fuer den statischen System-Prompt (90% guenstigere
         # cached Input-Tokens). Default AUS; jede Stoerung faellt sauber auf inline zurueck.
@@ -936,6 +1228,27 @@ class SonuClient:
         # damit alle drei Prozesse dieselbe Key-MENGE sehen und Cooldowns (per
         # Fingerprint) konsistent zuordnen.
         return load_keys_for_pool(base_dir)
+
+    def list_available_models(self) -> list[str]:
+        """Gibt Liste der unterstützten Gemini-Modelle zurück."""
+        return self.MODEL_CHAIN
+
+    def save_session(self, session_turns: list):
+        """Speichert die aktuelle Session im 4-Level-Gedächtnis (Global Learning)."""
+        try:
+            self.memory_mgr.save_session_learnings(session_turns)
+        except Exception:
+            pass
+
+    def get_key_pool_status(self) -> dict:
+        """Gibt detaillierten Status des Key-Pools zurück."""
+        self._pool.refresh()
+        return {
+            "total": self._pool.count(),
+            "available": self._pool.available_count(),
+            "active_index": self._pool.active_index(),
+            "details": self._pool.status_lines()
+        }
 
     def _load_shared_cooldowns(self) -> dict:
         """Kompat-Sicht fuer /rotator status: {anzeige_label: until_ts} der aktiven
@@ -1053,6 +1366,7 @@ class SonuClient:
                 try:
                     resp = self._chat.send_message(message)
                     self._log_real_usage(resp)
+                    self._model_pool.record_success(self._pool.active_index())
                     return resp
                 except Exception as e:
                     err = str(e)
@@ -1065,6 +1379,7 @@ class SonuClient:
 
                     if kind == "daily":
                         # Tages-Quota voll — Zelle (key, model) bis PT-Mitternacht sperren
+                        self._model_pool.record_failure(self._pool.active_index(), "daily")
                         self._model_pool.mark_cell_daily_exhausted(self._pool.active_index())
                         # Nächste freie Zelle suchen (anderes Modell oder anderer Key)
                         cell = self._model_pool.find_best_cell()
@@ -1090,6 +1405,7 @@ class SonuClient:
                     if kind == "rate":
                         # RPM-Limit oder Timeout — retryDelay aus Response lesen, sonst 60s
                         retry_delay = _parse_retry_delay(err) or 60.0
+                        self._model_pool.record_failure(self._pool.active_index(), "rate")
                         self._pool.mark_rate_limited(self._pool.active_index(), retry_delay)
                         self._model_pool.mark_cell_rate_limited(self._pool.active_index(), retry_delay)
                         # Sofort zum nächsten Key wechseln statt auf dem aktiven Key zu warten

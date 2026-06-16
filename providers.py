@@ -27,7 +27,7 @@ PROVIDERS = {
         "kind": "openai",
         "env_var": "OPENROUTER_API_KEY",
         "base_url": "https://openrouter.ai/api/v1",
-        "default_model": "deepseek/deepseek-v4-flash:free",
+        "default_model": "meta-llama/llama-3.3-70b-instruct:free",
     },
     "xai": {
         "label": "xAI (Grok)",

@@ -11,6 +11,7 @@ import glob
 import re
 import time
 import concurrent.futures
+import json
 
 class LazyTypesProxy:
     def __getattr__(self, name):
@@ -118,6 +119,52 @@ def grep_search(pattern: str, path: str = ".", context: int = 0) -> str:
                 except: continue
         return _truncate("\n\n".join(matches)) if matches else "Keine Treffer."
     except Exception as e: return f"FEHLER: {e}"
+
+def view_ast_skeleton(path: str) -> str:
+    """Extrahiert ein AST-Skelett einer Python-Datei (Klassen und Funktionssignaturen)."""
+    try:
+        import ast
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        tree = ast.parse(content, filename=path)
+        skeleton = []
+        for node in ast.iter_child_nodes(tree):
+            if isinstance(node, ast.ClassDef):
+                skeleton.append(f"class {node.name}:")
+                for subnode in node.body:
+                    if isinstance(subnode, ast.FunctionDef):
+                        args = [a.arg for a in subnode.args.args]
+                        skeleton.append(f"    def {subnode.name}({', '.join(args)}):")
+                    elif isinstance(subnode, ast.AsyncFunctionDef):
+                        args = [a.arg for a in subnode.args.args]
+                        skeleton.append(f"    async def {subnode.name}({', '.join(args)}):")
+            elif isinstance(node, ast.FunctionDef):
+                args = [a.arg for a in node.args.args]
+                skeleton.append(f"def {node.name}({', '.join(args)}):")
+            elif isinstance(node, ast.AsyncFunctionDef):
+                args = [a.arg for a in node.args.args]
+                skeleton.append(f"async def {node.name}({', '.join(args)}):")
+        return "\n".join(skeleton) if skeleton else "(Keine Klassen oder Funktionen gefunden)"
+    except Exception as e:
+        return f"FEHLER bei AST-Extraktion: {e}"
+
+def batch_grep_search(path: str, queries: str) -> str:
+    """Führt mehrere Grep-Suchen gleichzeitig aus. queries: JSON-Liste oder kommaseparierte Strings."""
+    try:
+        q_list = json.loads(queries)
+        if not isinstance(q_list, list):
+            q_list = [str(q_list)]
+    except:
+        q_list = [q.strip() for q in queries.split(",") if q.strip()]
+    
+    if not q_list:
+        return "Keine Suchbegriffe angegeben."
+        
+    results = []
+    for q in q_list:
+        res = grep_search(q, path)
+        results.append(f"SEARCH: {q}\n{res}")
+    return "\n" + "\n\n".join(results)
 
 def _show_diff(old_lines: list, new_lines: list, path: str) -> str:
     """Gibt einen farbigen unified diff als String zurück."""
@@ -269,7 +316,9 @@ def google_search(query: str) -> str:
         valid_results = []
         for r in results:
             # We check for specific automated traffic block phrases rather than just "bot"
-            if "Microsoft Support" not in r and "automated traffic" not in r.lower() and "unusual traffic" not in r.lower() and "captcha" not in r.lower():
+            # Avoiding generic "bot" check to allow strings like "robotics" or "robot"
+            blocked_phrases = ["automated traffic", "unusual traffic", "captcha", "bot detection", "access denied", "blocked"]
+            if "Microsoft Support" not in r and not any(phrase in r.lower() for phrase in blocked_phrases):
                 valid_results.append(r)
         
         if valid_results:
@@ -583,6 +632,39 @@ def edit_many(edits_json: str) -> str:
     return "\n".join(results)
 
 
+def consolidate_file_ops(ops_json: str) -> str:
+    """Führt mehrere Dateioperationen (read, grep, exists, list) in einem Aufruf aus.
+    ops_json: JSON-Array von Objekten wie {op: 'read', path: 'file.py'}.
+    """
+    try:
+        ops = json.loads(ops_json)
+    except Exception as e:
+        return f"FEHLER: Ungültiges JSON: {e}"
+    
+    if not isinstance(ops, list):
+        return "FEHLER: ops_json muss ein Array sein."
+        
+    results = []
+    for i, op_info in enumerate(ops):
+        op = op_info.get("op")
+        path = op_info.get("path", ".")
+        try:
+            if op == "read":
+                res = read_file(path, op_info.get("start_line"), op_info.get("end_line"))
+            elif op == "grep":
+                res = grep_search(op_info.get("pattern", ""), path, op_info.get("context", 0))
+            elif op == "exists":
+                res = "EXISTIERT" if os.path.exists(path) else "NICHT GEFUNDEN"
+            elif op == "list":
+                res = list_dir(path)
+            else:
+                res = f"Unbekannte Operation: {op}"
+        except Exception as e:
+            res = f"FEHLER: {e}"
+        results.append(f"OP #{i+1} [{op}] auf {path}:\n{res}")
+    return "\n\n".join(results)
+
+
 def patch_file(path: str, patch: str) -> str:
     """Wendet einen unified-diff Patch auf eine Datei an. Patch-Format: --- a/file +++ b/file @@ ... @@"""
     try:
@@ -750,6 +832,58 @@ def search_knowledge_base(query: str, top_k: int = 3) -> str:
         return f"FEHLER bei Wissenssuche: {e}"
 
 
+def _vault_root() -> str:
+    return os.environ.get("ANTIGRAVITY_VAULT", r"G:\Meine Ablage\Antigravity")
+
+
+def vault_context(project_id: str, query: str = None, full: bool = False) -> str:
+    """Holt kuratierten Projekt-Kontext aus dem Antigravity-Obsidian-Vault.
+
+    Ruft den vault-eigenen jit_context.py: kuratierter Slice (oder mit query ein
+    semantischer Slice fuer genau diese Aufgabe) statt ganze Notiz/Crawl -> quota-sparsam.
+    """
+    import subprocess
+    root = _vault_root()
+    script = os.path.join(root, "_system", "jit_context.py")
+    if not os.path.exists(script):
+        return f"FEHLER: Vault-Script nicht gefunden ({script}). ANTIGRAVITY_VAULT setzen?"
+    args = ["python", script, project_id]
+    if query:
+        args += ["--query", query]
+    if full:
+        args.append("--full")
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=90, cwd=root)
+        out = (r.stdout or "").strip()
+        err = (r.stderr or "").strip()
+        # jit_context gibt bei STALE (rc=3) den Body trotzdem auf stdout -> nutzbar,
+        # Staleness/Hinweise nur anhaengen. Hard-Fehler nur wenn gar kein Body kam.
+        if out:
+            return _truncate(out + (f"\n\n[Hinweis: {err}]" if err else ""))
+        if r.returncode != 0:
+            return f"FEHLER vault_context (rc={r.returncode}): {err or 'kein Output'}"
+        return out
+    except Exception as e:
+        return f"FEHLER vault_context: {e}"
+
+
+def vault_index() -> str:
+    """Listet bekannte Vault-Projekt-IDs + Status aus 00_AI_INDEX.json (Discovery fuer vault_context)."""
+    import json as _json
+    idx = os.path.join(_vault_root(), "00_AI_INDEX.json")
+    if not os.path.exists(idx):
+        return f"FEHLER: {idx} fehlt (erst `python _system/build_index.py` laufen lassen)."
+    try:
+        with open(idx, encoding="utf-8") as f:
+            projects = _json.load(f).get("projects", {})
+        lines = [f"- {pid}  [{p.get('status', '?')}]  updated={p.get('updated', '?')}"
+                 for pid, p in projects.items()]
+        return "\n".join(lines) or "Keine Projekte im Index."
+    except Exception as e:
+        return f"FEHLER vault_index: {e}"
+
+
 def diff_texts(text_a: str, text_b: str, label_a: str = "A", label_b: str = "B") -> str:
     """Vergleicht zwei Texte lokal (unified diff). Kein API-Call."""
     import difflib as _dl
@@ -843,6 +977,16 @@ def git_commit(message: str) -> str:
     """Führt ein git commit für alle geänderten Dateien aus."""
     run_shell("git add -A")
     return run_shell(f'git commit -m "{message}"')
+
+def git_log(count: int = 5) -> str:
+    """Gibt die letzten n Commits aus (Git-Historie)."""
+    return run_shell(f"git log -n {count}")
+
+def get_git_branch_and_commits() -> str:
+    """Gibt den aktuellen Git-Branch und die letzten Commits zurück."""
+    branch = run_shell("git rev-parse --abbrev-ref HEAD")
+    commits = run_shell("git log -n 5 --oneline")
+    return f"Branch: {branch}\nCommits:\n{commits}"
 
 def get_system_metrics() -> str:
     """Gibt CPU-, Speicher- und Festplattenauslastung des Systems zurück."""
@@ -1138,6 +1282,14 @@ def _schema(props, required): return types.Schema(type=types.Type.OBJECT, proper
 def _str(d): return types.Schema(type=types.Type.STRING, description=d)
 def _int(d): return types.Schema(type=types.Type.INTEGER, description=d)
 
+def code_map(path: str = ".", max_files: int = 200) -> str:
+    """Repo-Map: kompaktes Symbol-Skelett aller .py unter path (Signaturen, ohne Bodies)."""
+    try:
+        from repo_map import repo_map as _rm
+        return _rm(path or ".", max_files=int(max_files) if max_files else 200)
+    except Exception as e:
+        return f"FEHLER code_map: {e}"
+
 _REG = {
     "read_file": {"f": read_file, "s": True, "d": "Liest Datei. Nutze start_line/end_line.", "p": {"path": "Pfad", "start_line": "Start (int)", "end_line": "Ende (int)"}, "r": ["path"]},
     "list_dir": {"f": list_dir, "s": True, "d": "Listet Verzeichnis auf.", "p": {"path": "Pfad"}, "r": []},
@@ -1146,6 +1298,7 @@ _REG = {
     "replace": {"f": replace, "s": False, "d": "Surgical edit: ersetzt EINE Textstelle.", "p": {"path": "Pfad", "old_string": "Alt", "new_string": "Neu"}, "r": ["path", "old_string", "new_string"]},
     "write_file": {"f": write_file, "s": False, "d": "Schreibt Datei komplett neu.", "p": {"path": "Pfad", "content": "Inhalt"}, "r": ["path", "content"]},
     "run_shell": {"f": run_shell, "s": False, "d": "Fuehrt PowerShell-Befehl aus. Fuer lange Befehle mit Live-Output: stream=true setzen.", "p": {"command": "Befehl", "stream": "true fuer Live-Streaming des Outputs"}, "r": ["command"]},
+    "code_map": {"f": code_map, "s": True, "d": "Repo-Map: kompaktes Symbol-Skelett (Klassen/Funktions-Signaturen, ohne Bodies) aller .py unter path. Token-sparsame Codebase-Uebersicht statt ganze Dateien zu lesen -- erst code_map, dann gezielt read_file.", "p": {"path": "Wurzelverzeichnis (default .)", "max_files": "Max Dateien (int, default 200)"}, "r": []},
     "web_fetch": {"f": web_fetch, "s": True, "d": "Extrahiert Text von einer URL.", "p": {"url": "URL"}, "r": ["url"]},
     "google_search": {"f": google_search, "s": True, "d": "Sucht im Internet.", "p": {"query": "Suchbegriff"}, "r": ["query"]},
     "update_topic": {"f": update_topic, "s": True, "d": "Aktualisiert Kapitel im UI.", "p": {"title": "Titel", "summary": "Inhalt", "strategic_intent": "Ziel"}, "r": ["title", "summary"]},
@@ -1164,6 +1317,8 @@ _REG = {
     "read_background_output": {"f": read_background_output, "s": True, "d": "Liest den Output-Log eines Hintergrundprozesses.", "p": {"pid": "Prozess-ID (int)", "lines": "Anzahl letzter Zeilen (int, default 100)"}, "r": ["pid"]},
     "calculate": {"f": calculate, "s": True, "d": "Wertet mathematischen Ausdruck lokal aus (kein API-Call). Nutzt Python math-Modul. Z.B. 'sqrt(2)*pi' oder 'log(1000, 10)'.", "p": {"expression": "Mathematischer Ausdruck als String"}, "r": ["expression"]},
     "search_knowledge_base": {"f": search_knowledge_base, "s": True, "d": "Sucht in lokaler Wissensbasis (49 Research-Reports + Skills) via BM25. Kein API-Call. Ideal für Mechatronik, HFT, RL, Regelungstechnik.", "p": {"query": "Suchbegriff oder Frage", "top_k": "Anzahl Treffer (int, default 3)"}, "r": ["query"]},
+    "vault_index": {"f": vault_index, "s": True, "d": "Listet bekannte Antigravity-Vault-Projekt-IDs + Status aus 00_AI_INDEX.json. Discovery-Schritt VOR vault_context. Kein API-Call.", "p": {}, "r": []},
+    "vault_context": {"f": vault_context, "s": True, "d": "Holt kuratierten Projekt-Kontext aus dem Antigravity-Obsidian-Vault (jit_context.py). Kuratierter/semantischer Slice statt ganze Notiz -> quota-sparsam. Erst vault_index fuer die IDs. Kein API-Call.", "p": {"project_id": "Projekt-ID z.B. CRYPTO_HFT, QuantumCFO, Oekolopoly, DeepMindMap, Bewerbung_Tools", "query": "Optionale Aufgabe -> semantischer Slice statt ganzer Span", "full": "true = ganze Notiz statt Slice (bool)"}, "r": ["project_id"]},
     "diff_texts": {"f": diff_texts, "s": True, "d": "Vergleicht zwei Texte lokal (unified diff). Kein API-Call. Für Code-Review, vorher/nachher-Vergleiche.", "p": {"text_a": "Erster Text", "text_b": "Zweiter Text", "label_a": "Label für Text A", "label_b": "Label für Text B"}, "r": ["text_a", "text_b"]},
     "jules_remote_list": {"f": jules_remote_list, "s": True, "d": "Listet alle aktiven remote Google Jules Sessions auf. Repariert Tarball automatisch.", "p": {}, "r": []},
     "jules_remote_pull": {"f": jules_remote_pull, "s": False, "d": "Zieht Patch von Jules-Session und wendet ihn lokal an. Repariert Tarball automatisch.", "p": {"session_id": "Jules-Session ID (18-20 Ziffern)"}, "r": ["session_id"]},
@@ -1171,6 +1326,9 @@ _REG = {
     "git_status": {"f": git_status, "s": True, "d": "Gibt den aktuellen Git-Status aus.", "p": {}, "r": []},
     "git_diff": {"f": git_diff, "s": True, "d": "Zeigt alle uncommitteten Änderungen im Workspace (unified diff).", "p": {}, "r": []},
     "git_commit": {"f": git_commit, "s": False, "d": "Führt ein git commit für alle geänderten Dateien aus.", "p": {"message": "Commit-Beschreibung"}, "r": ["message"]},
+    "git_log": {"f": git_log, "s": True, "d": "Gibt die letzten n Commits aus (Git-Historie).", "p": {"count": "Anzahl der Commits (int)"}, "r": []},
+    "get_git_log": {"f": git_log, "s": True, "d": "Gibt die letzten n Commits aus (Git-Historie).", "p": {"count": "Anzahl der Commits (int)"}, "r": []},
+    "get_git_branch_and_commits": {"f": get_git_branch_and_commits, "s": True, "d": "Gibt den aktuellen Git-Branch und die letzten Commits zurück.", "p": {}, "r": []},
     "get_system_metrics": {"f": get_system_metrics, "s": True, "d": "Gibt CPU-, Speicher- und Festplattenauslastung des Systems zurück.", "p": {}, "r": []},
     "port_scanner": {"f": port_scanner, "s": True, "d": "Scannt einen Host auf offene Ports. ports_list z.B. '80,443,3000'.", "p": {"host": "IP oder Domain", "ports_list": "Kommaseparierte Liste von Ports"}, "r": ["host"]},
     "regex_replace": {"f": regex_replace, "s": False, "d": "Ersetzt Textstellen in einer Datei basierend auf einem regulären Ausdruck.", "p": {"path": "Dateipfad", "pattern": "Regex-Suchmuster", "replacement": "Ersetzungstext"}, "r": ["path", "pattern", "replacement"]},
@@ -1187,6 +1345,9 @@ _REG = {
     "antigravity_plan": {"f": antigravity_plan, "s": False, "d": "Generiert eine standardisierte 'implementation_plan.md' Datei im Antigravity-Stil.", "p": {"goal": "Zielbeschreibung", "changes": "Vorgeschlagene Änderungen", "verification": "Test- und Verifikationsschritte", "review_required": "Kritische Warnungen oder offene Fragen"}, "r": ["goal", "changes", "verification"]},
     "antigravity_task": {"f": antigravity_task, "s": False, "d": "Erstellt eine checkbare 'task.md' Todo-Liste im Antigravity-Stil.", "p": {"todos_list": "Kommaseparierte Aufgabenliste"}, "r": ["todos_list"]},
     "antigravity_walkthrough": {"f": antigravity_walkthrough, "s": False, "d": "Erstellt eine 'walkthrough.md' Datei zur Dokumentation und Verifikation.", "p": {"accomplished": "Durchgeführte Änderungen", "testing_results": "Testergebnisse & Verifikation"}, "r": ["accomplished", "testing_results"]},
+    "view_ast_skeleton": {"f": view_ast_skeleton, "s": True, "d": "Extrahiert ein AST-Skelett einer Python-Datei (Klassen und Funktionssignaturen).", "p": {"path": "Pfad zur Python-Datei"}, "r": ["path"]},
+    "batch_grep_search": {"f": batch_grep_search, "s": True, "d": "Führt mehrere Grep-Suchen gleichzeitig aus. queries: JSON-Liste oder kommaseparierte Strings.", "p": {"path": "Pfad", "queries": "Suchbegriffe (JSON oder CSV)"}, "r": ["path", "queries"]},
+    "consolidate_file_ops": {"f": consolidate_file_ops, "s": True, "d": "Führt mehrere Dateioperationen (read, grep, exists, list) in einem Aufruf aus. ops_json: JSON-Array von {op, path, ...} Objekten.", "p": {"ops_json": "JSON-Array von Operationen"}, "r": ["ops_json"]},
 }
 
 def get_tool_object():

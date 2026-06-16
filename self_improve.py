@@ -40,7 +40,7 @@ def main():
     log_path = os.path.join(logs_dir, "self_improvement_log.md")
     
     # Initialize Log
-    model_name = "llama-3.1-8b-instant"
+    model_name = "llama-3.3-70b-versatile"
     with open(log_path, "w", encoding="utf-8") as f:
         f.write(f"# Sonu CLI Auto-Evolution Logbook\n\n- **Target Duration:** {duration_min} minutes\n- **Provider:** Groq ({model_name})\n- **Start Time:** {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n---\n\n")
 
@@ -89,7 +89,7 @@ def main():
         # Read the file contents
         try:
             with open(file_path, "r", encoding="utf-8") as f:
-                code_content = f.read(2500)  # max 2500 characters to avoid 429 TPM limits
+                code_content = f.read()
         except Exception as e:
             log_message(log_path, f"❌ Failed to read {target_file}: {e}")
             continue
