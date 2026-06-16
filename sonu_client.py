@@ -262,6 +262,7 @@ class ModelKeyPool:
     # Fallback-Modellkette bei Quota-Erschöpfung eines Modells
     MODEL_FALLBACK = [
         "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
         "gemini-2.5-flash",
         "gemini-2.5-pro",
     ]
@@ -401,8 +402,9 @@ SYSTEM_INSTRUCTION = _load_system_instruction()
 
 class SonuClient:
 
-    # Modell-Kette: gemini-3.5-flash zuerst, bei Quota-Erschoepfung → pro
-    MODEL_CHAIN = ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.5-pro"]
+    # Modell-Kette: starkes gemini-3.5-flash zuerst (Qualitaet!), erst bei Quota-Erschoepfung
+    # → lite (billig) -> 2.5-flash -> 2.5-pro. Lite NIE primaer (war Ursache "kann gar nix").
+    MODEL_CHAIN = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro"]
 
     # Backoff wie Gemini CLI retry.ts: initialDelay=5s, max=30s, exponentiell
     BACKOFF = [5, 10, 20, 30]
