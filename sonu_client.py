@@ -920,6 +920,20 @@ class SonuClient:
 
         # Lokales Wissen injizieren (kein API-Call — verbessert Antwortqualität)
         enriched_input = self._inject_local_knowledge(user_input)
+        # Auto-Plan (opt-in SONU_AUTO_PLAN=1): bei komplexen Tasks Plan-zuerst erzwingen.
+        # Kein Extra-LLM-Call — das via Routing gewaehlte staerkere Modell plant selbst.
+        if os.environ.get("SONU_AUTO_PLAN", "0") == "1":
+            try:
+                from smart_router import SmartRouter as _SRP
+                if _SRP().needs_moa(user_input):
+                    enriched_input = (
+                        "[PLANE ZUERST] Bevor du Tools aufrufst: skizziere in 3-6 nummerierten "
+                        "Schritten deinen Plan, dann fuehre ihn vollstaendig aus und verifiziere am Ende.\n\n"
+                        "Aufgabe:\n" + enriched_input
+                    )
+                    ui.update_status("Auto-Plan: komplexe Aufgabe -> Plan-zuerst")
+            except Exception:
+                pass
         try:
             resp = self._send(enriched_input)
         except QuotaExhaustedException as e:
