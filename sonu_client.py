@@ -1759,7 +1759,8 @@ class SonuClient:
                 if len(hist) > 60:
                     # Hysterese: erst bei >60 auf 40 trimmen -> Chat-Rebuild ~alle 20 Turns
                     # statt jeden Turn (reset_chat baut den SDK-Chat komplett neu).
-                    self.reset_chat(history=hist[-40:])
+                    # Erste Nachricht (urspruengliches Ziel) pinnen, damit sie nicht weggetrimmt wird.
+                    self.reset_chat(history=hist[:1] + hist[-39:])
                 elif len(hist) > 20:
                     # Compress tool results in old entries (keep last 10 intact)
                     for _h in hist[:-10]:
