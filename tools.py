@@ -1341,9 +1341,30 @@ def remember(note: str) -> str:
         return f"FEHLER: {e}"
 
 
+def run_tests(path: str = "") -> str:
+    """Fuehrt Python-Tests aus (pytest, oder direkt eine .py-Testdatei) und gibt das Ergebnis
+    zurueck — zur Verifikation von VERHALTEN, nicht nur Syntax. path optional."""
+    import subprocess, sys
+    target = (path or "").strip()
+    try:
+        if target.endswith(".py"):
+            cmd = [sys.executable, target]
+        else:
+            cmd = [sys.executable, "-m", "pytest", "-q"] + ([target] if target else [])
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+                           encoding="utf-8", errors="replace")
+        out = ((p.stdout or "") + (p.stderr or "")).strip()
+        return _truncate(f"[exit {p.returncode}]\n{out or '(kein Output)'}")
+    except subprocess.TimeoutExpired:
+        return "FEHLER: Test-Timeout nach 300s"
+    except Exception as e:
+        return f"FEHLER: {e}"
+
+
 _REG = {
     "read_file": {"f": read_file, "s": True, "d": "Liest eine Datei. start_line/end_line angeben, um gezielt einen Bereich zu lesen (vorher grep_search, um die Zeilen zu finden). Ganze grosse Dateien nur lesen, wenn fuer Korrektheit noetig.", "p": {"path": "Pfad", "start_line": "Start (int)", "end_line": "Ende (int)"}, "r": ["path"]},
     "remember": {"f": remember, "s": True, "d": "Working-Memory: merkt sich eine kurze Erkenntnis/Entscheidung fuer den aktuellen Task. Nutze es, sobald du etwas Wichtiges findest (Pfad, Wert, Ursache), das du spaeter brauchst — so vergisst du nicht, was du herausgefunden hast.", "p": {"note": "Kurze Notiz"}, "r": ["note"]},
+    "run_tests": {"f": run_tests, "s": True, "d": "Fuehrt Python-Tests aus (pytest, oder direkt eine .py-Testdatei) und gibt das Ergebnis zurueck. Nutze es, um VERHALTEN zu verifizieren (nicht nur Syntax), bevor du 'fertig' sagst. path optional.", "p": {"path": "Testdatei oder Verzeichnis (optional)"}, "r": []},
     "list_dir": {"f": list_dir, "s": True, "d": "Listet Verzeichnis auf.", "p": {"path": "Pfad"}, "r": []},
     "glob_files": {"f": glob_files, "s": True, "d": "Findet Dateien via Glob-Muster.", "p": {"pattern": "Muster", "path": "Startpfad"}, "r": ["pattern"]},
     "grep_search": {"f": grep_search, "s": True, "d": "Regex-Suche ueber Dateien mit context-Zeilen drumherum. Erster Schritt vor read_file, um relevante Zeilen zu finden. path scopen fuer Tempo.", "p": {"pattern": "Regex", "path": "Pfad", "context": "Anzahl Zeilen (int)"}, "r": ["pattern"]},
