@@ -1361,10 +1361,91 @@ def run_tests(path: str = "") -> str:
         return f"FEHLER: {e}"
 
 
+def _mcp_load_config():
+    """Laedt MCP-Server aus SONU_MCP_CONFIG (JSON-Liste [{name,command,args}])."""
+    import os as _os, json as _json
+    p = (_os.environ.get("SONU_MCP_CONFIG", "") or "").strip()
+    if not p or not _os.path.isfile(p):
+        return None
+    try:
+        with open(p, encoding="utf-8") as f:
+            cfg = _json.load(f)
+        return cfg if isinstance(cfg, list) else None
+    except Exception:
+        return None
+
+
+def _mcp_find(cfg, server):
+    return next((x for x in cfg if x.get("name") == server or x.get("command") == server), None)
+
+
+def mcp_list() -> str:
+    """Listet konfigurierte MCP-Server und ihre verfuegbaren Tools (Model Context Protocol)."""
+    import asyncio
+    cfg = _mcp_load_config()
+    if not cfg:
+        return "MCP nicht konfiguriert. Setze SONU_MCP_CONFIG=<pfad.json> mit [{name,command,args}]."
+    from mcp_client import MCPClient
+    async def _go(s):
+        c = MCPClient(s["command"], s.get("args"))
+        try:
+            if await c.start():
+                tools = await c.list_tools()
+                names = ", ".join(t.get("name", "?") for t in tools)
+                return f"{s.get('name', s['command'])}: {names or '(keine Tools)'}"
+            return f"{s.get('name', s['command'])}: Start fehlgeschlagen"
+        finally:
+            try:
+                await c.stop()
+            except Exception:
+                pass
+    out = []
+    for s in cfg:
+        try:
+            out.append(asyncio.run(_go(s)))
+        except Exception as e:
+            out.append(f"{s.get('name', '?')}: FEHLER {e}")
+    return "\n".join(out)
+
+
+def mcp_call(server: str, tool: str, args_json: str = "{}") -> str:
+    """Ruft ein Tool eines MCP-Servers auf. server=Name aus SONU_MCP_CONFIG, tool=Toolname, args_json=JSON-Objekt."""
+    import asyncio, json as _json
+    cfg = _mcp_load_config()
+    if not cfg:
+        return "MCP nicht konfiguriert (SONU_MCP_CONFIG)."
+    s = _mcp_find(cfg, server)
+    if not s:
+        return f"FEHLER: MCP-Server '{server}' nicht in SONU_MCP_CONFIG."
+    try:
+        args = _json.loads(args_json) if args_json else {}
+    except Exception as e:
+        return f"FEHLER: args_json ungueltig: {e}"
+    from mcp_client import MCPClient
+    async def _go():
+        c = MCPClient(s["command"], s.get("args"))
+        try:
+            if not await c.start():
+                return "FEHLER: MCP-Server-Start fehlgeschlagen."
+            res = await c.call_tool(tool, args)
+            return _json.dumps(res, ensure_ascii=False)
+        finally:
+            try:
+                await c.stop()
+            except Exception:
+                pass
+    try:
+        return _truncate(asyncio.run(_go()))
+    except Exception as e:
+        return f"FEHLER: {e}"
+
+
 _REG = {
     "read_file": {"f": read_file, "s": True, "d": "Liest eine Datei. start_line/end_line angeben, um gezielt einen Bereich zu lesen (vorher grep_search, um die Zeilen zu finden). Ganze grosse Dateien nur lesen, wenn fuer Korrektheit noetig.", "p": {"path": "Pfad", "start_line": "Start (int)", "end_line": "Ende (int)"}, "r": ["path"]},
     "remember": {"f": remember, "s": True, "d": "Working-Memory: merkt sich eine kurze Erkenntnis/Entscheidung fuer den aktuellen Task. Nutze es, sobald du etwas Wichtiges findest (Pfad, Wert, Ursache), das du spaeter brauchst — so vergisst du nicht, was du herausgefunden hast.", "p": {"note": "Kurze Notiz"}, "r": ["note"]},
     "run_tests": {"f": run_tests, "s": True, "d": "Fuehrt Python-Tests aus (pytest, oder direkt eine .py-Testdatei) und gibt das Ergebnis zurueck. Nutze es, um VERHALTEN zu verifizieren (nicht nur Syntax), bevor du 'fertig' sagst. path optional.", "p": {"path": "Testdatei oder Verzeichnis (optional)"}, "r": []},
+    "mcp_list": {"f": mcp_list, "s": True, "d": "Listet konfigurierte MCP-Server (Model Context Protocol) und ihre Tools. Erweitert Sonu um beliebige externe Tool-Server (SONU_MCP_CONFIG).", "p": {}, "r": []},
+    "mcp_call": {"f": mcp_call, "s": False, "d": "Ruft ein Tool eines MCP-Servers auf (zuerst mcp_list fuer Server-/Toolnamen). args_json = JSON-Objekt der Argumente.", "p": {"server": "Servername", "tool": "Toolname", "args_json": "JSON-Objekt"}, "r": ["server", "tool"]},
     "list_dir": {"f": list_dir, "s": True, "d": "Listet Verzeichnis auf.", "p": {"path": "Pfad"}, "r": []},
     "glob_files": {"f": glob_files, "s": True, "d": "Findet Dateien via Glob-Muster.", "p": {"pattern": "Muster", "path": "Startpfad"}, "r": ["pattern"]},
     "grep_search": {"f": grep_search, "s": True, "d": "Regex-Suche ueber Dateien mit context-Zeilen drumherum. Erster Schritt vor read_file, um relevante Zeilen zu finden. path scopen fuer Tempo.", "p": {"pattern": "Regex", "path": "Pfad", "context": "Anzahl Zeilen (int)"}, "r": ["pattern"]},
