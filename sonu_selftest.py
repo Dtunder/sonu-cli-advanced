@@ -28,8 +28,12 @@ def main():
         line(_WARN, f".env nicht geladen: {e}")
 
     print("\n=== Provider-Keys (nur Vorhandensein) ===")
-    have_gem = _present("GEMINI_API_KEY")
-    line(_OK if have_gem else _FAIL, f"GEMINI_API_KEY: {'gesetzt' if have_gem else 'FEHLT'}")
+    try:
+        from cooldown_store import load_keys_for_pool
+        n_keys = len(load_keys_for_pool(os.path.dirname(os.path.abspath(__file__))))
+        line(_OK if n_keys > 0 else _FAIL, f"Gemini-Key-Pool: {n_keys} Keys geladen")
+    except Exception as e:
+        line(_WARN, f"Gemini-Key-Pool nicht pruefbar: {e}")
     for k in ("GROQ_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY", "HUGGINGFACE_API_KEY", "OPENAI_API_KEY"):
         line(_OK if _present(k) else _WARN, f"{k}: {'gesetzt' if _present(k) else 'fehlt (Fallback eingeschraenkt)'}")
 
