@@ -169,9 +169,16 @@ def post_tool(tool_name: str, args: dict, result: str) -> str:
                 ok, msg = check_syntax(path)
                 if not ok:
                     logger.warning("[Integrator] Syntax-Fehler nach %s: %s — starte Auto-Fix.", tool_name, msg)
-                    fix_ok, logs = run_formatter_and_fixer(path)
-                    fix_summary = " | ".join(logs[-2:])
-                    result = result + f"\n[AutoLint] {'OK' if fix_ok else 'FAIL'}: {fix_summary}"
+                    run_formatter_and_fixer(path)
+                    ok2, msg2 = check_syntax(path)
+                    if ok2:
+                        result = result + "\n[AutoLint OK] Syntax nach Auto-Fix valide."
+                    else:
+                        result = result + (
+                            f"\n[VERIFY-FAIL] Dein Edit an {os.path.basename(path)} erzeugt einen Syntaxfehler: "
+                            f"{msg2 or msg}. Auto-Fix hat es NICHT behoben. Lies die betroffene Stelle "
+                            f"(read_file) und korrigiere sie jetzt, bevor du weitermachst."
+                        )
                 else:
                     logger.debug("[Integrator] Syntax OK nach %s.", tool_name)
             except Exception as e:
