@@ -974,6 +974,10 @@ class SonuClient:
         _parallel_on = os.environ.get("SONU_PARALLEL_TOOLS", "0") == "1"
         _goal_anchor_on = os.environ.get("SONU_GOAL_ANCHOR", "1") != "0"
         _progress = []  # Working-Memory: kompakte Spur ausgefuehrter Tool-Calls (gegen Such-Drift/Wiederholung)
+        try:
+            _tools._SCRATCHPAD.clear()  # remember()-Notizen pro Task frisch
+        except Exception:
+            pass
 
         for step in range(max_steps):
             if step == 10:
@@ -1255,9 +1259,14 @@ class SonuClient:
                 _goal = " ".join((user_input or "").split())
                 if _goal:
                     _done = " | ".join(_progress[-6:]) or "(noch nichts)"
-                    _anchor = ('[ZIEL-ANKER] Urspruengliche Aufgabe: "{}". Bereits ausgefuehrt: {}. '
+                    try:
+                        _notes = " · ".join((_tools._SCRATCHPAD or [])[-5:])
+                    except Exception:
+                        _notes = ""
+                    _nx = f' Gemerkte Notizen: {_notes}.' if _notes else ''
+                    _anchor = ('[ZIEL-ANKER] Urspruengliche Aufgabe: "{}". Bereits ausgefuehrt: {}.{} '
                                'Wiederhole keinen dieser Calls. Bist du noch auf Kurs? Liegt die noetige '
-                               'Info bereits vor, gib JETZT die finale Antwort statt weiterzusuchen.').format(_goal[:200], _done)
+                               'Info bereits vor, gib JETZT die finale Antwort statt weiterzusuchen.').format(_goal[:200], _done, _nx)
                     try:
                         response_parts[-1] = types.Part.from_function_response(
                             name=_last_tool_name,

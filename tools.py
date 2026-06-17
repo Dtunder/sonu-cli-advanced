@@ -1329,8 +1329,21 @@ def code_map(path: str = ".", max_files: int = 200) -> str:
     except Exception as e:
         return f"FEHLER code_map: {e}"
 
+_SCRATCHPAD = []
+
+
+def remember(note: str) -> str:
+    """Merkt sich eine kurze Erkenntnis/Entscheidung fuer den aktuellen Task (Working-Memory)."""
+    try:
+        _SCRATCHPAD.append(str(note).strip()[:300])
+        return f"OK gemerkt ({len(_SCRATCHPAD)} Notizen)."
+    except Exception as e:
+        return f"FEHLER: {e}"
+
+
 _REG = {
     "read_file": {"f": read_file, "s": True, "d": "Liest eine Datei. start_line/end_line angeben, um gezielt einen Bereich zu lesen (vorher grep_search, um die Zeilen zu finden). Ganze grosse Dateien nur lesen, wenn fuer Korrektheit noetig.", "p": {"path": "Pfad", "start_line": "Start (int)", "end_line": "Ende (int)"}, "r": ["path"]},
+    "remember": {"f": remember, "s": True, "d": "Working-Memory: merkt sich eine kurze Erkenntnis/Entscheidung fuer den aktuellen Task. Nutze es, sobald du etwas Wichtiges findest (Pfad, Wert, Ursache), das du spaeter brauchst — so vergisst du nicht, was du herausgefunden hast.", "p": {"note": "Kurze Notiz"}, "r": ["note"]},
     "list_dir": {"f": list_dir, "s": True, "d": "Listet Verzeichnis auf.", "p": {"path": "Pfad"}, "r": []},
     "glob_files": {"f": glob_files, "s": True, "d": "Findet Dateien via Glob-Muster.", "p": {"pattern": "Muster", "path": "Startpfad"}, "r": ["pattern"]},
     "grep_search": {"f": grep_search, "s": True, "d": "Regex-Suche ueber Dateien mit context-Zeilen drumherum. Erster Schritt vor read_file, um relevante Zeilen zu finden. path scopen fuer Tempo.", "p": {"pattern": "Regex", "path": "Pfad", "context": "Anzahl Zeilen (int)"}, "r": ["pattern"]},
