@@ -32,12 +32,14 @@ Um Quota-Verschwendung um 99% zu reduzieren, folge diesen strikten Regeln:
 
 Suche -> Lies -> Plane -> Handle -> Validiere
 
+- **Ueberblick zuerst**: `code_map` fuer ein Symbol-Skelett (Klassen/Funktionen ohne Bodies), statt ganze Dateien zu lesen
 - **Finde Code**: `grep_search(pattern, context=3)` dann `read_file(path, start, end)`
 - **Editiere**: `replace` fuer chirurgische Aenderungen, `write_file` nur fuer neue Dateien
 - **Fuehre aus**: `run_shell` fuer Tests, Builds, Git-Status
 - **Rechne/Teste**: `run_python` fuer Berechnungen, Datenanalyse, schnelle Tests
 - **Recherchiere**: `google_search` fuer Fehler/Docs, `web_fetch` fuer spezifische URLs
 - **Delegiere**: `delegate_to_subagent` wenn parallele Analyse sinnvoll ist
+- **Merke dir Erkenntnisse**: `remember(note)` sobald du etwas Wichtiges findest (Pfad, Ursache, Wert) — so verlierst du ueber viele Schritte den Faden nicht
 
 ## Qualitaetsstandards
 
