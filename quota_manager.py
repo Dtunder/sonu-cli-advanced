@@ -16,6 +16,8 @@ _STATE_FILE = _STATE_DIR / "quota_state.json"
 # Preise USD pro 1 Mio Token (input, output) — paid-tier Schätzung zur Kostenanzeige.
 # Quelle: Google AI Pricing (Stand grob). Anpassbar.
 PRICES = {
+    "gemini-3.5-flash":       (0.10,  0.40),
+    "gemini-3.5-flash-lite":  (0.07,  0.30),
     "gemini-2.5-pro":         (1.25, 10.00),
     "gemini-2.5-flash":       (0.30,  2.50),
     "gemini-2.0-flash":       (0.10,  0.40),
@@ -24,6 +26,8 @@ PRICES = {
 
 # Free-Tier Tageslimits (Requests pro Tag, Tokens pro Tag) — grobe Defaults, editierbar.
 FREE_TIER = {
+    "gemini-3.5-flash":       {"rpd": 1500,  "tpd": 1_000_000},
+    "gemini-3.5-flash-lite":  {"rpd": 1500,  "tpd": 1_000_000},
     "gemini-2.5-pro":         {"rpd": 100,   "tpd": 1_000_000},
     "gemini-2.5-flash":       {"rpd": 250,   "tpd": 1_000_000},
     "gemini-2.0-flash":       {"rpd": 200,   "tpd": 1_000_000},

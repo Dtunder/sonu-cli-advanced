@@ -224,6 +224,33 @@ def write_file(path: str, content: str) -> str:
         return f"OK: {len(content)} Bytes geschrieben."
     except Exception as e: return f"FEHLER: {e}"
 
+def _fuzzy_replace_block(content, old_string, new_string):
+    """Whitespace-toleranter Block-Ersatz als Fallback fuer den exakten Match.
+    Vergleicht zeilenweise nach .strip() und ersetzt NUR bei EINDEUTIGEM Treffer.
+    Gibt (new_content, info) oder (None, grund). Aendert nichts ausserhalb des Blocks.
+    """
+    needle = old_string.splitlines()
+    if not needle:
+        return None, "leerer old_string"
+    clines = content.splitlines(keepends=True)
+    target = [l.strip() for l in needle]
+    norm = [l.rstrip("\r\n").strip() for l in clines]
+    n = len(target)
+    hits = [i for i in range(len(clines) - n + 1) if norm[i:i + n] == target]
+    if not hits:
+        return None, "kein fuzzy-Treffer"
+    if len(hits) > 1:
+        return None, f"{len(hits)} fuzzy-Treffer (mehrdeutig)"
+    i = hits[0]
+    last = clines[i + n - 1]
+    trail = "\r\n" if last.endswith("\r\n") else ("\n" if last.endswith("\n") else "")
+    repl = new_string
+    if trail and not repl.endswith(("\n", "\r\n")):
+        repl += trail
+    new_content = "".join(clines[:i] + [repl] + clines[i + n:])
+    return new_content, f"fuzzy Z.{i + 1}-{i + n}"
+
+
 def replace(path: str, old_string: str, new_string: str) -> str:
     """Ersetzt Textstelle chirurgisch. Zeigt Diff und fragt nach Bestätigung."""
     try:
@@ -231,10 +258,18 @@ def replace(path: str, old_string: str, new_string: str) -> str:
     except Exception as e: return f"FEHLER beim Lesen: {e}"
 
     count = content.count(old_string)
-    if count == 0: return "FEHLER: 'old_string' nicht gefunden."
     if count > 1: return f"FEHLER: {count} Treffer. Sei praeziser."
-
-    new_content = content.replace(old_string, new_string)
+    if count == 1:
+        new_content = content.replace(old_string, new_string)
+        _mode = "exakt"
+    else:
+        # Exakt-Miss -> Whitespace-toleranter Fuzzy-Fallback (nur bei eindeutigem Treffer)
+        new_content, _info = _fuzzy_replace_block(content, old_string, new_string)
+        if new_content is None:
+            return ("FEHLER [type=no_match tool=replace]: 'old_string' nicht gefunden "
+                    f"({_info}).\nHINWEIS: Kopiere den Zielblock exakt aus read_file (inkl. "
+                    "Einrueckung) oder grenze ihn auf wenige eindeutige Zeilen ein.")
+        _mode = _info
     old_lines = content.splitlines(keepends=True)
     new_lines = new_content.splitlines(keepends=True)
     diff_str = _show_diff(old_lines, new_lines, path)
@@ -243,7 +278,7 @@ def replace(path: str, old_string: str, new_string: str) -> str:
             return "ABGEBROCHEN: Nutzer hat Änderung abgelehnt."
     try:
         with open(path, "w", encoding="utf-8") as f: f.write(new_content)
-        return "OK: 1 Stelle ersetzt."
+        return f"OK: 1 Stelle ersetzt ({_mode})."
     except Exception as e: return f"FEHLER beim Schreiben: {e}"
 
 # --- SYSTEM & TOOLS ---
@@ -580,17 +615,22 @@ def edit_many(edits_json: str) -> str:
         except Exception as e:
             return f"FEHLER: Datei '{path}' nicht lesbar: {e}"
         count = content.count(old_str)
-        if count == 0:
-            return f"FEHLER: Edit #{i+1} '{path}': 'old_string' nicht gefunden."
         if count > 1:
             return f"FEHLER: Edit #{i+1} '{path}': {count} Treffer. Sei präziser."
-        validated.append((path, content, old_str, new_str))
+        if count == 1:
+            new_content = content.replace(old_str, new_str)
+            mode = "exakt"
+        else:
+            new_content, _info = _fuzzy_replace_block(content, old_str, new_str)
+            if new_content is None:
+                return f"FEHLER: Edit #{i+1} '{path}': 'old_string' nicht gefunden ({_info})."
+            mode = _info
+        validated.append((path, content, new_content, mode))
 
     # Diff-Preview
     import difflib
     diff_lines = []
-    for path, content, old_str, new_str in validated:
-        new_content = content.replace(old_str, new_str)
+    for path, content, new_content, mode in validated:
         old_lines = content.splitlines(keepends=True)
         new_lines = new_content.splitlines(keepends=True)
         diff = list(difflib.unified_diff(old_lines, new_lines, fromfile=f"a/{path}", tofile=f"b/{path}", lineterm=""))
@@ -621,12 +661,11 @@ def edit_many(edits_json: str) -> str:
 
     # Anwenden
     results = []
-    for path, content, old_str, new_str in validated:
-        new_content = content.replace(old_str, new_str)
+    for path, content, new_content, mode in validated:
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(new_content)
-            results.append(f"OK: {path}")
+            results.append(f"OK: {path} ({mode})")
         except Exception as e:
             results.append(f"FEHLER {path}: {e}")
     return "\n".join(results)
@@ -1291,12 +1330,12 @@ def code_map(path: str = ".", max_files: int = 200) -> str:
         return f"FEHLER code_map: {e}"
 
 _REG = {
-    "read_file": {"f": read_file, "s": True, "d": "Liest Datei. Nutze start_line/end_line.", "p": {"path": "Pfad", "start_line": "Start (int)", "end_line": "Ende (int)"}, "r": ["path"]},
+    "read_file": {"f": read_file, "s": True, "d": "Liest eine Datei. start_line/end_line angeben, um gezielt einen Bereich zu lesen (vorher grep_search, um die Zeilen zu finden). Ganze grosse Dateien nur lesen, wenn fuer Korrektheit noetig.", "p": {"path": "Pfad", "start_line": "Start (int)", "end_line": "Ende (int)"}, "r": ["path"]},
     "list_dir": {"f": list_dir, "s": True, "d": "Listet Verzeichnis auf.", "p": {"path": "Pfad"}, "r": []},
     "glob_files": {"f": glob_files, "s": True, "d": "Findet Dateien via Glob-Muster.", "p": {"pattern": "Muster", "path": "Startpfad"}, "r": ["pattern"]},
-    "grep_search": {"f": grep_search, "s": True, "d": "Regex-Suche mit Kontextzeilen.", "p": {"pattern": "Regex", "path": "Pfad", "context": "Anzahl Zeilen (int)"}, "r": ["pattern"]},
-    "replace": {"f": replace, "s": False, "d": "Surgical edit: ersetzt EINE Textstelle.", "p": {"path": "Pfad", "old_string": "Alt", "new_string": "Neu"}, "r": ["path", "old_string", "new_string"]},
-    "write_file": {"f": write_file, "s": False, "d": "Schreibt Datei komplett neu.", "p": {"path": "Pfad", "content": "Inhalt"}, "r": ["path", "content"]},
+    "grep_search": {"f": grep_search, "s": True, "d": "Regex-Suche ueber Dateien mit context-Zeilen drumherum. Erster Schritt vor read_file, um relevante Zeilen zu finden. path scopen fuer Tempo.", "p": {"pattern": "Regex", "path": "Pfad", "context": "Anzahl Zeilen (int)"}, "r": ["pattern"]},
+    "replace": {"f": replace, "s": False, "d": "Chirurgischer Edit: ersetzt GENAU eine Textstelle. old_string muss eindeutig sein — kopiere ihn VERBATIM aus read_file inkl. Einrueckung. Bei reiner Whitespace-Abweichung greift ein Fuzzy-Fallback (nur bei eindeutigem Treffer). 0 oder mehrere Treffer -> Fehler: praeziser werden. Mehrere Stellen -> edit_many.", "p": {"path": "Pfad", "old_string": "Alt (verbatim, eindeutig)", "new_string": "Neu"}, "r": ["path", "old_string", "new_string"]},
+    "write_file": {"f": write_file, "s": False, "d": "Schreibt/ueberschreibt eine Datei KOMPLETT. Nur fuer neue Dateien oder echten Voll-Ersatz — fuer Teilaenderungen IMMER replace/edit_many (sonst Datenverlust-Risiko).", "p": {"path": "Pfad", "content": "Inhalt"}, "r": ["path", "content"]},
     "run_shell": {"f": run_shell, "s": False, "d": "Fuehrt PowerShell-Befehl aus. Fuer lange Befehle mit Live-Output: stream=true setzen.", "p": {"command": "Befehl", "stream": "true fuer Live-Streaming des Outputs"}, "r": ["command"]},
     "code_map": {"f": code_map, "s": True, "d": "Repo-Map: kompaktes Symbol-Skelett (Klassen/Funktions-Signaturen, ohne Bodies) aller .py unter path. Token-sparsame Codebase-Uebersicht statt ganze Dateien zu lesen -- erst code_map, dann gezielt read_file.", "p": {"path": "Wurzelverzeichnis (default .)", "max_files": "Max Dateien (int, default 200)"}, "r": []},
     "web_fetch": {"f": web_fetch, "s": True, "d": "Extrahiert Text von einer URL.", "p": {"url": "URL"}, "r": ["url"]},
@@ -1306,7 +1345,7 @@ _REG = {
     "delegate_to_subagent": {"f": delegate_to_subagent, "s": False, "d": "Delegiert an Sub-Agenten.", "p": {"agent_name": "investigator|generalist|architect", "prompt": "Aufgabe"}, "r": ["agent_name", "prompt"]},
     "run_python": {"f": run_python, "s": True, "d": "Führt Python-Code aus. Für Berechnungen, Datenanalyse, schnelle Tests. Kein Filesystem-Zugriff nötig.", "p": {"code": "Python-Code als String"}, "r": ["code"]},
     "patch_file": {"f": patch_file, "s": False, "d": "Wendet unified-diff Patch auf Datei an. Besser als replace bei mehreren Änderungen.", "p": {"path": "Dateipfad", "patch": "unified-diff Patch"}, "r": ["path", "patch"]},
-    "edit_many": {"f": edit_many, "s": False, "d": "Batch-Edit: Mehrere chirurgische Edits auf verschiedene Dateien in EINER Aktion. edits_json: JSON-Array von {path, old_string, new_string}. Atomar: zuerst alle validieren, dann alle anwenden.", "p": {"edits_json": "JSON-Array von {path, old_string, new_string} Objekten"}, "r": ["edits_json"]},
+    "edit_many": {"f": edit_many, "s": False, "d": "Batch-Edit: Mehrere chirurgische Edits auf verschiedene Dateien in EINER Aktion. edits_json: JSON-Array von {path, old_string, new_string}. Jeder old_string muss eindeutig sein (verbatim aus read_file, inkl. Einrueckung); bei Whitespace-Abweichung greift Fuzzy-Fallback. Atomar: erst alle validieren, dann alle anwenden — schlaegt EIN Edit fehl, bricht alles ab.", "p": {"edits_json": "JSON-Array von {path, old_string, new_string} Objekten"}, "r": ["edits_json"]},
     "read_pdf": {"f": read_pdf, "s": True, "d": "Liest Text aus einer PDF-Datei. pages z.B. '1-5' oder '3'. Max 20 Seiten ohne pages.", "p": {"path": "Pfad zur PDF-Datei", "pages": "Seitenbereich z.B. '1-5'"}, "r": ["path"]},
     "read_image": {"f": read_image, "s": True, "d": "Analysiert Bild via Gemini Vision: Screenshots, Diagramme, UI-Mockups, Code-Fotos.", "p": {"path": "Pfad zur Bilddatei (jpg/png/gif/webp)", "question": "Was soll analysiert werden?"}, "r": ["path"]},
     "notebook_read": {"f": notebook_read, "s": True, "d": "Liest Jupyter Notebook (.ipynb): alle Zellen und Outputs.", "p": {"path": "Pfad zum .ipynb Notebook"}, "r": ["path"]},
@@ -1360,7 +1399,9 @@ def get_tool_object():
 def is_safe(name): return _REG.get(name, {}).get("s", False)
 
 def dispatch(name, args):
-    if name not in _REG: return f"Unbekannt: {name}"
+    if name not in _REG:
+        return (f"FEHLER [type=unknown_tool tool={name}]: Unbekanntes Tool.\n"
+                "HINWEIS: Nutze nur registrierte Tools; pruefe den exakten Namen.")
     try:
         # Konvertiere string booleans ("true"/"false") zu echten booleans
         clean = {}
@@ -1373,7 +1414,20 @@ def dispatch(name, args):
         # Zentrale Kappung: jedes Tool-Ergebnis deckeln (idempotent zu per-Tool _truncate),
         # damit auch nicht-truncatende Tools die History nicht aufblaehen.
         return _truncate(result) if isinstance(result, str) else result
-    except Exception as e: return f"FEHLER: {e}"
+    except TypeError as e:
+        # Meist falsche/fehlende Argumente -> dem Modell konkret zurueckgeben
+        return (f"FEHLER [type=bad_args tool={name}]: {e}\n"
+                f"HINWEIS: Pruefe die erwarteten Parameter von '{name}' und rufe es mit "
+                "korrekten Argumenten erneut auf (keine Wiederholung des gleichen Calls).")
+    except FileNotFoundError as e:
+        return (f"FEHLER [type=not_found tool={name}]: {e}\n"
+                "HINWEIS: Pfad existiert nicht — finde ihn erst via list_dir/glob_files.")
+    except PermissionError as e:
+        return (f"FEHLER [type=permission tool={name}]: {e}\n"
+                "HINWEIS: Datei evtl. gesperrt/geoeffnet; anderen Pfad waehlen oder spaeter erneut.")
+    except Exception as e:
+        return (f"FEHLER [type=exception tool={name}]: {type(e).__name__}: {e}\n"
+                "HINWEIS: Aendere den Ansatz statt denselben Call zu wiederholen.")
 
 def get_openai_tools():
     out = []

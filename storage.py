@@ -102,6 +102,8 @@ class StorageManager:
 
     # Preise in USD per 1M Tokens (Input / Output)
     _PRICES = {
+        "gemini-3.5-flash":       (0.10,   0.40),
+        "gemini-3.5-flash-lite":  (0.07,   0.30),
         "gemini-2.5-flash":       (0.075,  0.30),
         "gemini-2.0-flash":       (0.10,   0.40),
         "llama-3.3-70b-versatile":(0.59,   0.79),

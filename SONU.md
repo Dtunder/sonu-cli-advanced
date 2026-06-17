@@ -68,12 +68,12 @@ Orchestrierung via: `C:\Users\user\.gemini\antigravity-ide\scratch\run_jules_mul
 
 
 
-## 2. Provider-Hierarchie (Mai 2026)
-- **Primär:** `gemini-2.5-flash` (komplex) / `gemini-2.5-flash-lite` (einfach) — auto-routing via route_task()
+## 2. Provider-Hierarchie (Juni 2026)
+- **Primär:** `gemini-3.5-flash-lite` (einfach) / `gemini-3.5-flash` (komplex) — auto-routing via route_task()
 - **Parallel-Backup:** `groq/llama-3.3-70b-versatile`
-- **Fallback-Kette:** gemini-2.5-flash → gemini-2.5-flash-lite → gemini-2.0-flash
+- **Fallback-Kette:** gemini-3.5-flash-lite → gemini-3.5-flash → gemini-2.5-flash → gemini-2.5-pro
 - **Quota-Cells:** 20 Keys × 4 Modelle = 80 Budget-Zellen (ModelKeyPool)
-- KRITISCH: `gemini-3.5-flash` existiert NICHT — nie setzen
+- **Modelle:** gemini-3.5-flash-lite, gemini-3.5-flash, gemini-2.5-flash, gemini-2.5-pro
 
 ## 6. Aktive Skills (2026-05-29)
 - architect, brainstorm, code-review, cybernetic-thinking, debug-master, diagnose, explainer, hft-engineer, jules-expert, quant-hft, security-review, system-architect

@@ -119,7 +119,7 @@ class AdvancedQuotaDiet:
             self._log_route("floor", floor, user_input)
             return floor
 
-        simple_model = os.getenv("ROUTE_MODEL_SIMPLE", "gemini-3.5-flash").strip()
+        simple_model = os.getenv("ROUTE_MODEL_SIMPLE", "gemini-3.5-flash-lite").strip()
         complex_model = os.getenv("ROUTE_MODEL_COMPLEX", "gemini-3.5-flash").strip()
 
         # Cross-Agent-Budget-Drossel: ist das GETEILTE Tagesbudget (Claude+Sonu+

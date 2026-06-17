@@ -40,7 +40,7 @@ class TerminalUI:
         self.console.print("   [bold cyan]▗▟▀[/bold cyan] ")
         self.console.print("  [bold cyan]▝▀[/bold cyan]    ")
         self.console.print()
-        self.console.print("  [bold white]Gemini CLI[/bold white]  [dim]v0.45.0-nightly[/dim]")
+        self.console.print("  [bold white]Sonu CLI[/bold white]  [dim]v0.45.0-nightly[/dim]")
         self.console.print(f"  [dim]/help für Befehle · /yolo für Auto-Approve · Quota-Saver: [/dim][bold {quota_color}]{quota_saver}[/bold {quota_color}]")
         self.console.print("  [dim]" + "─" * 50 + "[/dim]")
         self.console.print()
@@ -69,14 +69,14 @@ class TerminalUI:
 
     def display_response(self, text):
         self.console.print()
-        self.console.print("[bold magenta]Gemini[/bold magenta]")
+        self.console.print("[bold magenta]Sonu[/bold magenta]")
         self.console.print(Markdown(text))
         self.console.print()
 
     def display_stream(self, response_stream):
         from rich.live import Live
         self.console.print()
-        self.console.print("[bold magenta]Gemini[/bold magenta]")
+        self.console.print("[bold magenta]Sonu[/bold magenta]")
         full_text = ""
         try:
             with Live(Markdown(""), console=self.console, refresh_per_second=15, transient=False) as live:
@@ -109,6 +109,9 @@ class TerminalUI:
             arg_str = arg_str[:97] + "..."
         self._tool_start_time = time.monotonic()
         self.console.print(f"[dim]{icon} [bold]{name}[/bold]({arg_str})[/dim]", end="")
+        import sys
+        sys.stdout.flush()
+
 
     def show_tool_result(self, name, result, rejected=False):
         elapsed = time.monotonic() - getattr(self, "_tool_start_time", time.monotonic())

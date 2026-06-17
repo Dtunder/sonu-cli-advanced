@@ -264,16 +264,29 @@ _monitor_instance: Optional[HealthMonitor] = None
 _monitor_lock = threading.Lock()
 
 
-def get_monitor() -> HealthMonitor:
+class DummyMonitor:
+    ident = 0
+    is_critical = False
+    def is_alive(self): return False
+    def start(self): pass
+    def stop(self): pass
+    def get_status_line(self): return "[Health] HealthMonitor deaktiviert."
+    def get_snapshot(self): return None
+
+def get_monitor():
     """Gibt den globalen HealthMonitor zurück, startet ihn beim ersten Aufruf."""
     global _monitor_instance
-    if _monitor_instance is not None and _monitor_instance.is_alive():
+    if os.getenv("SONU_DISABLE_HEALTH_MONITOR", "").lower() == "true":
+        return DummyMonitor()
+
+    if _monitor_instance is not None and getattr(_monitor_instance, "is_alive", lambda: False)():
         return _monitor_instance
     with _monitor_lock:
-        if _monitor_instance is None or not _monitor_instance.is_alive():
+        if _monitor_instance is None or not getattr(_monitor_instance, "is_alive", lambda: False)():
             _monitor_instance = HealthMonitor()
             _monitor_instance.start()
     return _monitor_instance
+
 
 
 def stop_monitor():

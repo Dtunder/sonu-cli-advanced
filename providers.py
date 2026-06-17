@@ -48,7 +48,7 @@ PROVIDERS = {
         "kind": "openai",
         "env_var": None,
         "base_url": "http://localhost:11434/v1",
-        "default_model": "llama3",
+        "default_model": "llama3.2:3b",
     },
 }
 

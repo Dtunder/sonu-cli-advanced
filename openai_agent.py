@@ -67,6 +67,71 @@ class OpenAICompatibleAgent:
         else:
             self.messages[0] = sys_msg
 
+    def sync_history(self, gemini_history):
+        if not gemini_history:
+            return
+        
+        self._build_system_message()
+        for content in gemini_history:
+            role = content.role
+            openai_role = "user" if role == "user" else "assistant"
+            
+            parts = getattr(content, "parts", [])
+            if not parts:
+                continue
+                
+            is_tool_response = False
+            for part in parts:
+                if getattr(part, "function_response", None):
+                    is_tool_response = True
+                    break
+            
+            if is_tool_response:
+                for part in parts:
+                    fr = getattr(part, "function_response", None)
+                    if fr:
+                        tc_id = getattr(fr, "id", None) or f"call_{fr.name}"
+                        # Check response content
+                        resp_val = fr.response
+                        if isinstance(resp_val, dict) and "result" in resp_val:
+                            resp_val = resp_val["result"]
+                        self.messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "name": fr.name,
+                            "content": str(resp_val)
+                        })
+            else:
+                text_parts = []
+                tool_calls = []
+                for part in parts:
+                    if getattr(part, "text", None):
+                        text_parts.append(part.text)
+                    elif getattr(part, "function_call", None):
+                        fc = part.function_call
+                        tc_id = getattr(fc, "id", None) or f"call_{fc.name}"
+                        tool_calls.append({
+                            "id": tc_id,
+                            "type": "function",
+                            "function": {
+                                "name": fc.name,
+                                "arguments": json.dumps(dict(fc.args)) if fc.args else "{}"
+                            }
+                        })
+                
+                msg = {"role": openai_role}
+                if text_parts:
+                    msg["content"] = "\n".join(text_parts)
+                else:
+                    msg["content"] = ""
+                
+                if tool_calls:
+                    msg["tool_calls"] = tool_calls
+                
+                self.messages.append(msg)
+
+
+
     def _get_tool_specs(self):
         base_tools = tools.get_openai_tools()
         
@@ -114,7 +179,8 @@ class OpenAICompatibleAgent:
                 
                 try:
                     start_time = time.time()
-                    resp = self.client.chat.completions.create(**kwargs)
+                    with ui.show_spinner(f"Warte auf {self.provider_name} ({self.model})..."):
+                        resp = self.client.chat.completions.create(**kwargs)
                     latency = (time.time() - start_time) * 1000
                 except openai.BadRequestError as e:
                     err_msg = str(e).lower()
@@ -130,10 +196,12 @@ class OpenAICompatibleAgent:
                         kwargs.pop("tools", None)
                         kwargs.pop("tool_choice", None)
                         start_time = time.time()
-                        resp = self.client.chat.completions.create(**kwargs)
+                        with ui.show_spinner(f"Warte auf {self.provider_name} ({self.model})..."):
+                            resp = self.client.chat.completions.create(**kwargs)
                         latency = (time.time() - start_time) * 1000
                     else:
                         raise e
+
             except openai.RateLimitError:
                 raise  # propagate directly — sonu_client._is_rate_limit_error() handles rotation
             except Exception:
