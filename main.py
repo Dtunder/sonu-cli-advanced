@@ -2212,8 +2212,25 @@ def main():
 
             # Agentischer Turn
             ui.start_thinking()
+            # Auto-Debate (opt-in SONU_AUTO_DEBATE=1): komplexe reine Reasoning-Frage ohne
+            # Tool-Bedarf -> Multi-Provider-Konsens (Gemini+Groq+OpenRouter) statt Single-Model.
+            _debated = False
+            if os.environ.get("SONU_AUTO_DEBATE", "0") == "1":
+                try:
+                    from smart_router import SmartRouter as _SRD
+                    _sr = _SRD()
+                    if _sr.needs_moa(cmd) and not _sr.needs_tools(cmd):
+                        from debate_engine import GroupDebateEngine
+                        _dr = GroupDebateEngine(client, ui).run_debate(cmd)
+                        if isinstance(_dr, dict) and _dr.get("best_proposal"):
+                            response = _dr["best_proposal"]
+                            _debated = True
+                            ui.show_agent_status(f"[Auto-Debate] Konsens via {_dr.get('best_provider', '?')}")
+                except Exception:
+                    _debated = False
             try:
-                response = client.run_agent_turn(cmd, ui)
+                if not _debated:
+                    response = client.run_agent_turn(cmd, ui)
             except QuotaExhaustedException as qe:
                 response = _try_fallback_providers(cmd, ui, qe)
             finally:
