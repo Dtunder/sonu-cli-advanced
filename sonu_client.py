@@ -1,3 +1,7 @@
+import sys
+import os
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills"))
+from antigravity_adapter import AntigravityAdapter
 import os
 import time
 from google import genai
@@ -382,6 +386,15 @@ class SonuClient:
         """Wrapper fuer den Agent-Loop mit kaskadierendem automatischem Provider-Fallback.
         Versucht alle verfuegbaren Provider nacheinander, bis einer erfolgreich antwortet.
         """
+
+        # Auto-activate antigravity mode based on task description
+        if AntigravityAdapter.should_auto_activate(user_input):
+            if self.skills_mgr.active_skill != "antigravity-mode":
+                self.set_skill("antigravity-mode")
+                ui.show_tool_result("activate_skill", "Automatisch in den Antigravity-Modus gewechselt (Komplexe Aufgabe erkannt).", rejected=False)
+
+            # Append instructions directly to the prompt instead of replacing it
+            user_input += "\n\n" + AntigravityAdapter.setup_verification_loop_instructions()
         is_online = self._check_internet_connection()
         if not is_online and "ollama" in providers.list_providers() and self.provider != "ollama":
             self.set_provider("ollama")
