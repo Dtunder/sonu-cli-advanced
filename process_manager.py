@@ -21,13 +21,19 @@ class ProcessManager:
         log_file = open(log_path, "w", encoding="utf-8", errors="replace")
         
         # subprocess starten
+        cmd_args = ["powershell", "-Command", command] if os.name == 'nt' else ["sh", "-c", command]
+        kwargs = {
+            "stdout": log_file,
+            "stderr": log_file,
+            "stdin": subprocess.DEVNULL,
+            "text": True
+        }
+        if os.name == 'nt':
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+
         proc = subprocess.Popen(
-            ["powershell", "-Command", command],
-            stdout=log_file,
-            stderr=log_file,
-            stdin=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0,
-            text=True
+            cmd_args,
+            **kwargs
         )
         
         self.tasks[task_id] = {
