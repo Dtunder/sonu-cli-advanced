@@ -1,0 +1,12 @@
+rules:
+  - id: rule-1
+    description: "Route Python formatting tasks"
+    conditions:
+      - "task_type == format"
+      - "language == python"
+    action: "python_formatter_agent"
+  - id: rule-2
+    description: "Route general questions"
+    conditions:
+      - "task_type == question"
+    action: "qa_agent"
