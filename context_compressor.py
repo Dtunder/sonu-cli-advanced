@@ -25,8 +25,8 @@ def get_model_limit(model_name: str) -> int:
         return 128_000
     return 128_000 # Default fallback
 
-def compress_openai_messages(messages: list, model_name: str, client_or_agent) -> list:
-    """Komprimiert OpenAI-kompatible Nachrichten, falls Limit überschritten."""
+def compress_openai_messages(messages: list, model_name: str, client_or_agent, keep_last_n_turns: int = 10) -> list:
+    """Komprimiert OpenAI-kompatible Nachrichten, falls Limit überschritten. Behält die letzten N Turns intakt."""
     limit = get_model_limit(model_name)
     threshold = int(limit * 0.7)
     
@@ -44,16 +44,20 @@ def compress_openai_messages(messages: list, model_name: str, client_or_agent) -
             sys_end = i + 1
 
     history_msgs = messages[sys_end:]
-    if len(history_msgs) < 3:
+
+    # Sicherstellen, dass die letzten N Turns (Nachrichten) intakt bleiben
+    # Wir komprimieren alles davor.
+    if len(history_msgs) <= keep_last_n_turns:
         return messages # Zu kurz für Kompression
         
-    # Wir wollen die ältesten 30% der history messages komprimieren
-    to_compress_count = int(len(history_msgs) * 0.3)
-    # Nicht mitten in einem tool_call / tool response abbrechen
+    to_compress_count = len(history_msgs) - keep_last_n_turns
+
+    # Wir wollen die ältesten Nachrichten komprimieren,
+    # aber nicht mitten in einem tool_call / tool response abbrechen
     while to_compress_count < len(history_msgs) and history_msgs[to_compress_count].get("role") == "tool":
         to_compress_count += 1
         
-    if to_compress_count == 0:
+    if to_compress_count == 0 or to_compress_count >= len(history_msgs):
         return messages
         
     msgs_to_compress = history_msgs[:to_compress_count]
@@ -92,8 +96,8 @@ def summarize_messages_openai(messages: list, agent) -> str:
     except Exception as e:
         return f"Kontext komprimiert, aber Zusammenfassung schlug fehl: {e}"
 
-def compress_gemini_history(history: list, model_name: str, client) -> list:
-    """Komprimiert Gemini Chat History, falls Limit überschritten."""
+def compress_gemini_history(history: list, model_name: str, client, keep_last_n_turns: int = 10) -> list:
+    """Komprimiert Gemini Chat History, falls Limit überschritten. Behält die letzten N Turns intakt."""
     limit = get_model_limit(model_name)
     threshold = int(limit * 0.7)
     
@@ -110,10 +114,10 @@ def compress_gemini_history(history: list, model_name: str, client) -> list:
     if total_tokens <= threshold:
         return history
         
-    if len(history) < 3:
+    if len(history) <= keep_last_n_turns:
         return history
          
-    to_compress_count = int(len(history) * 0.3)
+    to_compress_count = len(history) - keep_last_n_turns
     if to_compress_count % 2 != 0:
         to_compress_count += 1 # Paarweise (user/model) lassen
         
