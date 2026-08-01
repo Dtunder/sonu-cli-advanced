@@ -6,6 +6,7 @@ Tool-Registry, System-Prompt (inkl. Performance-Overlay).
 import os
 import sys
 import time
+from sonu_version import __version__
 
 _OK, _WARN, _FAIL = "  OK  ", " WARN ", " FAIL "
 _problems = []
@@ -36,7 +37,7 @@ def _probe_models(url, key, header="Authorization"):
         headers={
             header: value,
             "Accept": "application/json",
-            "User-Agent": "Sonu-CLI/0.45 health-check",
+            "User-Agent": f"Sonu-CLI/{__version__} health-check",
         },
     )
     started = time.monotonic()

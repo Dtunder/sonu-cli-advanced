@@ -1,0 +1,19 @@
+[tool.pytest.ini_options]
+minversion = "9.1"
+addopts = "-ra --strict-config --strict-markers"
+testpaths = ["."]
+python_files = ["test_*.py"]
+norecursedirs = [".git", ".sonu", ".venv", "logs", "recherche_ergebnisse"]
+filterwarnings = [
+    "error",
+    "ignore:'_UnionGenericAlias' is deprecated and slated for removal in Python 3.17:DeprecationWarning:google\\.genai\\.types",
+]
+
+[tool.ruff]
+target-version = "py310"
+exclude = [".git", ".sonu", ".venv", "logs", "recherche_ergebnisse"]
+
+[tool.ruff.lint]
+# Das Release-Gate fokussiert auf Fehlerklassen mit Laufzeitwirkung. Eine breite
+# Style-Migration des historischen Codes ist ein separater, nicht-funktionaler Umbau.
+select = ["E9", "F63", "F7", "F82"]

@@ -65,6 +65,23 @@ def test_idempotency_returns_existing_job(isolated_jobs, tmp_path, monkeypatch):
     assert "duplicate" not in " ".join(request["command"])
 
 
+def test_read_json_retries_transient_windows_access_error(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    path.write_text('{"status": "ready"}', encoding="utf-8")
+    original_read_text = Path.read_text
+    attempts = {"count": 0}
+
+    def flaky_read_text(self, *args, **kwargs):
+        if self == path and attempts["count"] < 2:
+            attempts["count"] += 1
+            raise PermissionError("transient replace race")
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    assert sonu_job._read_json(path) == {"status": "ready"}
+    assert attempts["count"] == 2
+
+
 def test_workspace_write_requires_scope():
     parser = sonu_job._build_parser()
     args = parser.parse_args([

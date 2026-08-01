@@ -88,9 +88,11 @@ def test_prune_and_remove():
     s = CooldownStore(path, KEYS)
     s.mark_key(1, "rate", 600)
     # Abgelaufenen Eintrag direkt auf die Platte schreiben (umgeht _mutate-Prune).
-    raw = json.load(open(path, encoding="utf-8"))
+    with open(path, encoding="utf-8") as handle:
+        raw = json.load(handle)
     raw["keys"][s.fps[2]] = {"until": time.time() - 5, "kind": "rate"}
-    json.dump(raw, open(path, "w", encoding="utf-8"))
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(raw, handle)
     removed = s.prune_now()
     assert removed >= 1, f"removed={removed}"
     assert s.is_key_available(2)        # abgelaufen -> weg

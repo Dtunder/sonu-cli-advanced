@@ -570,9 +570,9 @@ def web_fetch(url: str) -> str:
 
 def google_search(query: str) -> str:
     """Sucht im Web via DuckDuckGo (Gemini CLI Ersatz) mit robustem Wikipedia Fallback."""
-    from duckduckgo_search import DDGS
     results = []
     try:
+        from ddgs import DDGS
         with DDGS() as ddgs:
             results = [f"{r['title']}: {r['body']} ({r['href']})" for r in ddgs.text(query, max_results=5)]
         

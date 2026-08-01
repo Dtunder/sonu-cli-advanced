@@ -1,14 +1,27 @@
 @echo off
+setlocal
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8
 
-:: Auto-Recovery for .env
-if not exist "%~dp0.env" (
-    if exist "%~dp0.env.bak" (
-        copy "%~dp0.env.bak" "%~dp0.env" >nul
-    ) else if exist "%~dp0.env.example" (
-        copy "%~dp0.env.example" "%~dp0.env" >nul
-    )
-)
+if exist "%~dp0.venv\Scripts\python.exe" goto run_venv
 
-"C:\Users\user\AppData\Local\Python\pythoncore-3.14-64\python.exe" "%~dp0main.py" %*
+where py.exe >nul 2>&1
+if not errorlevel 1 goto run_launcher
+
+where python.exe >nul 2>&1
+if not errorlevel 1 goto run_python
+
+echo FEHLER: Python 3 wurde nicht gefunden. Fuehre zuerst setup.ps1 aus. 1>&2
+exit /b 1
+
+:run_venv
+"%~dp0.venv\Scripts\python.exe" "%~dp0main.py" %*
+exit /b %errorlevel%
+
+:run_launcher
+py -3 "%~dp0main.py" %*
+exit /b %errorlevel%
+
+:run_python
+python "%~dp0main.py" %*
+exit /b %errorlevel%

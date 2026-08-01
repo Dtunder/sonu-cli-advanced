@@ -61,6 +61,28 @@ class AdvancedQuotaDiet:
         except Exception:
             self.encoding = None
 
+    def close(self) -> None:
+        """Close the current thread's persistent SQLite connection."""
+        thread_local = getattr(self, "_tls", None)
+        connection = getattr(thread_local, "conn", None) if thread_local else None
+        if connection is not None:
+            try:
+                connection.close()
+            finally:
+                del thread_local.conn
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def _get_connection(self):
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         # Persistente thread-lokale Verbindung: spart Open/Close-Overhead pro Turn.

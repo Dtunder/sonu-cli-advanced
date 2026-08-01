@@ -13,6 +13,7 @@ import secrets
 import subprocess
 import sys
 import time
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -81,7 +82,16 @@ def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _read_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+    for attempt in range(4):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, PermissionError, json.JSONDecodeError):
+            if attempt == 3:
+                raise
+            # Windows kann waehrend os.replace/AV-Scanning kurz den Zugriff
+            # verweigern. Der Backoff bleibt lokal, deterministisch und < 0,1 s.
+            time.sleep(0.01 * (2 ** attempt))
+    raise AssertionError("unreachable")
 
 
 def _job_dir(job_id: str) -> Path:
@@ -187,7 +197,13 @@ def _spawn_worker(job_id: str) -> int:
     else:
         kwargs["start_new_session"] = True
     process = subprocess.Popen(command, **kwargs)
-    return process.pid
+    pid = process.pid
+    # Der Worker ist absichtlich vom kurzlebigen Submit-Prozess entkoppelt. Den
+    # lokalen Wrapper sofort freigeben, ohne den weiterlaufenden Worker zu warten.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ResourceWarning)
+        del process
+    return pid
 
 
 def _submit(

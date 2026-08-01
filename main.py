@@ -18,6 +18,23 @@ for logger_name in ("httpx", "httpcore", "urllib3", "google", "openai"):
     logging.getLogger(logger_name).setLevel(logging.WARNING)
 
 from terminal_ui import TerminalUI
+from sonu_version import __version__
+
+
+CLI_HELP = f"""Sonu CLI {__version__}
+
+Verwendung:
+  sonu.bat                         Interaktive Sitzung starten
+  sonu.bat --task \"AUFGABE\"      Einzelnen Agent-Turn ausfuehren
+  sonu.bat --doctor               Lokale Installation diagnostizieren
+  sonu.bat --jules-answer ...     Sichere Jules-Antwortpruefung
+  sonu.bat --version              Version anzeigen
+  sonu.bat --help                 Diese Hilfe anzeigen
+
+Sicherheitsstandard:
+  Schreibende oder externe Aktionen bleiben bestaetigungspflichtig. Provider
+  koennen mit SONU_DISABLED_PROVIDERS explizit aus dem Routing genommen werden.
+"""
 
 def save_session_to_sonu_md(session_turns):
     if not session_turns:
@@ -219,6 +236,14 @@ def _try_fallback_providers(user_input: str, ui, qe) -> str | None:
 def main():
     import os
     global ui
+
+    if any(arg in ("--help", "-h") for arg in sys.argv[1:]):
+        print(CLI_HELP)
+        return 0
+    if "--version" in sys.argv[1:]:
+        print(__version__)
+        return 0
+
     ui = TerminalUI()
 
     # --- JULES-ANSWER MODE (safe, text-only, no tools, no interactive loop) ---

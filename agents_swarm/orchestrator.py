@@ -3,10 +3,11 @@ import os
 import sys
 import sqlite3
 
-# Pfad zu den Agenten-Modulen muss VOR den lokalen Imports stehen
-sys.path.insert(0, os.path.dirname(__file__))
-
-from vector_memory import VectorMemory
+try:
+    from .vector_memory import VectorMemory
+except ImportError:  # Direkter Skriptstart aus agents_swarm/ bleibt moeglich.
+    sys.path.insert(0, os.path.dirname(__file__))
+    from vector_memory import VectorMemory
 
 class SwarmOrchestrator:
     def __init__(self):

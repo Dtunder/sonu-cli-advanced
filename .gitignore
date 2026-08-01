@@ -35,6 +35,7 @@ recherche_log.md
 .sonu/
 .sonu-profile.json
 !.sonu-profile.json.example
+agents_swarm/.chroma_db/
 _kb_index.json
 problems.json
 diff.patch
