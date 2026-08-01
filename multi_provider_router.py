@@ -14,8 +14,8 @@ import asyncio
 import logging
 import os
 import time
-from dataclasses import dataclass, field
-from typing import Optional, List, Dict
+from dataclasses import dataclass
+from typing import Optional, List
 import httpx
 
 logger = logging.getLogger(__name__)
@@ -68,8 +68,6 @@ class Provider:
 
 
 def build_default_providers() -> List[Provider]:
-    big = os.getenv("BIG_MODEL", "gemini-3.5-flash")
-    small = os.getenv("SMALL_MODEL", "gemini-2.5-flash")
     ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     atomic_chat_url = os.getenv("ATOMIC_CHAT_BASE_URL", "http://127.0.0.1:1337")
 
@@ -87,8 +85,8 @@ def build_default_providers() -> List[Provider]:
             ping_url="https://openrouter.ai/api/v1/models",
             api_key_env="OPENROUTER_API_KEY",
             cost_per_1k_tokens=0.0,   # free models bevorzugt
-            big_model="deepseek/deepseek-v4-flash:free",
-            small_model="meta-llama/llama-3.3-70b-instruct:free",
+            big_model="nvidia/nemotron-3-super-120b-a12b:free",
+            small_model="nvidia/nemotron-3-nano-30b-a3b:free",
         ),
         Provider(
             name="groq",
@@ -139,7 +137,6 @@ class MultiProviderRouter:
         for p in self.providers:
             tasks.append(self._ping_provider(p))
         await asyncio.gather(*tasks, return_exceptions=True)
-        available = [p for p in self.providers if p.healthy and p.is_configured]
         self._initialized = True
 
     async def _ping_provider(self, provider: Provider) -> None:
@@ -156,7 +153,7 @@ class MultiProviderRouter:
             async with httpx.AsyncClient(timeout=3.0) as client:
                 resp = await client.get(provider.ping_url, headers=headers)
                 elapsed_ms = (time.monotonic() - start) * 1000
-                if resp.status_code in (200, 400, 401, 403):
+                if resp.status_code == 200:
                     provider.healthy = True
                     provider.latency_ms = elapsed_ms
                     provider.avg_latency_ms = elapsed_ms

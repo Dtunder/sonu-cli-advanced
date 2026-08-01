@@ -133,39 +133,82 @@ def suggest_command(cmd: str):
     slash_name = cmd.split()[0].lower()
     return get_close_matches(slash_name, KNOWN_SLASH_COMMANDS, n=3, cutoff=0.55)
 
+def _fallback_chain():
+    """Return a free/local-first fallback chain; paid K3 is explicit opt-in."""
+    import os
+
+    openrouter_key = os.getenv("OPENROUTER_API_KEY")
+    chain = [
+        ("openrouter", openrouter_key, "https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct:free"),
+        ("openrouter", openrouter_key, "https://openrouter.ai/api/v1", "qwen/qwen3-next-80b-a3b-instruct:free"),
+        ("openrouter", openrouter_key, "https://openrouter.ai/api/v1", "qwen/qwen3-coder:free"),
+    ]
+    if os.getenv("SONU_ALLOW_PAID_K3_FALLBACK", "0") == "1":
+        chain.append(("openrouter", openrouter_key, "https://openrouter.ai/api/v1", "moonshotai/kimi-k3"))
+    chain.extend([
+        ("groq", os.getenv("GROQ_API_KEY"), "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+        ("ollama", "ollama", "http://localhost:11434/v1", os.getenv("OLLAMA_FALLBACK_MODEL", "llama3.2:3b")),
+    ])
+    return chain
+
+
 def _try_fallback_providers(user_input: str, ui, qe) -> str | None:
     """Bei Gemini-Quota-Exhaustion: OpenRouter (free) → Groq → xAI → HuggingFace als Fallback."""
     import os
     from openai import OpenAI
+    from context_compressor import count_openai_message_tokens
+    from storage import StorageManager
+
+    storage = StorageManager()
 
     # OpenRouter-Free-Modelle sind stark, aber stark rate-limited (429). Daher MEHRERE
     # gueltige Free-IDs hintereinander, damit ein 429 nicht sofort auf das schwache
     # Ollama-3B durchfaellt (= Hauptursache fuer "schlechte Antwortqualitaet" wenn
     # Gemini limitiert ist). IDs am 2026-06-16 live gegen /api/v1/models verifiziert;
     # das alte "deepseek/deepseek-v4-flash:free" gab 404 (nicht mehr gratis).
-    _or = os.getenv("OPENROUTER_API_KEY")
-    FALLBACK_CHAIN = [
-        ("openrouter", _or, "https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct:free"),
-        ("openrouter", _or, "https://openrouter.ai/api/v1", "qwen/qwen3-next-80b-a3b-instruct:free"),
-        ("openrouter", _or, "https://openrouter.ai/api/v1", "qwen/qwen3-coder:free"),
-        ("groq",       os.getenv("GROQ_API_KEY"),       "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
-        # Ollama: kein API-Key, laeuft lokal (kein Internet noetig). Letzter Fallback.
-        ("ollama",     "ollama",                         "http://localhost:11434/v1",       os.getenv("OLLAMA_FALLBACK_MODEL", "llama3.2:3b")),
-    ]
-
-    for name, key, base_url, model in FALLBACK_CHAIN:
+    for name, key, base_url, model in _fallback_chain():
         if not key:
             continue
+        reservation_id = None
+        projected_cost = 0.0
         try:
             ui.show_info(f"[yellow]Gemini erschoepft → Fallback: {name} ({model})[/yellow]")
             oai = OpenAI(api_key=key, base_url=base_url)
+            messages = [{"role": "user", "content": user_input}]
+            max_tokens = 4096
+            if "kimi-k3" in model.lower():
+                max_tokens = min(
+                    max_tokens,
+                    max(1, int(os.getenv("SONU_K3_MAX_OUTPUT_TOKENS", "32768"))),
+                )
+                reservation_id, projected_cost = storage.enforce_k3_budget(
+                    count_openai_message_tokens(messages, model),
+                    max_tokens,
+                )
             resp = oai.chat.completions.create(
                 model=model,
-                messages=[{"role": "user", "content": user_input}],
-                max_tokens=4096,
+                messages=messages,
+                max_tokens=max_tokens,
             )
+            usage = getattr(resp, "usage", None)
+            actual_cost = None
+            if usage:
+                prompt_tokens = getattr(usage, "prompt_tokens", 0)
+                completion_tokens = getattr(usage, "completion_tokens", 0)
+                actual_cost = storage.estimate_cost(model, prompt_tokens, completion_tokens)
+                storage.log_token_usage(
+                    name,
+                    model,
+                    prompt_tokens,
+                    completion_tokens,
+                    0.0,
+                    actual_cost,
+                )
+            if reservation_id:
+                storage.settle_k3_budget(reservation_id, actual_cost)
             return resp.choices[0].message.content
         except Exception as e:
+            storage.release_k3_budget(reservation_id)
             ui.show_info(f"[dim]{name} fehlgeschlagen: {e}[/dim]")
             continue
 
@@ -174,8 +217,15 @@ def _try_fallback_providers(user_input: str, ui, qe) -> str | None:
 
 
 def main():
+    import os
     global ui
     ui = TerminalUI()
+
+    # --- JULES-ANSWER MODE (safe, text-only, no tools, no interactive loop) ---
+    if "--jules-answer" in sys.argv:
+        from sonu_jules_answer import cli_main as _jules_cli_main
+        sys.exit(_jules_cli_main())
+
     from sonu_client import SonuClient, QuotaExhaustedException
 
     # --- DOCTOR MODE ---
@@ -184,6 +234,7 @@ def main():
         import os
         import subprocess
         from rich.table import Table
+        _doctor_failed = False
 
         table = Table(title="System Health Check")
         table.add_column("Component", style="cyan")
@@ -207,6 +258,7 @@ def main():
             table.add_row("Crucial Imports", "[green]✓[/green]", "All present")
         else:
             table.add_row("Crucial Imports", "[red]✗[/red]", f"Missing: {', '.join(missing)}")
+            _doctor_failed = True
 
         # 3. Env File Check
         base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -218,8 +270,11 @@ def main():
             has_key = "GEMINI_API_KEY" in env_vars or "GEMINI_KEY_POOL" in env_vars
             table.add_row(".env File", "[green]✓[/green]", "Found & accessible")
             table.add_row("Gemini Keys", "[green]✓[/green]" if has_key else "[red]✗[/red]", "Keys present" if has_key else "No keys found")
+            if not has_key:
+                _doctor_failed = True
         else:
             table.add_row(".env File", "[red]✗[/red]", "File missing")
+            _doctor_failed = True
 
         # 4. Git Check
         try:
@@ -227,6 +282,7 @@ def main():
             table.add_row("Git Repository", "[green]✓[/green]", "Git installed")
         except Exception:
             table.add_row("Git Repository", "[red]✗[/red]", "Git missing")
+            _doctor_failed = True
         
         # 5. Client Test
         try:
@@ -253,9 +309,51 @@ def main():
                           f"{_fb} {'ready' if _ok else 'nicht gepullt'} | {len(_models)} Modelle lokal")
         except Exception as _oe:
             table.add_row("Ollama Fallback", "[dim]–[/dim]", f"Offline ({_oe})")
+
+        # 7. Exercise the actual trust, credential and permission boundaries.
+        try:
+            import harness as _doctor_harness
+            _doctor_harness.init(base_dir=base_dir)
+            _security_failures = _doctor_harness.security_self_check()
+            _harness_ok = not _security_failures
+            table.add_row(
+                "Security Harness",
+                "[green]✓[/green]" if _harness_ok else "[red]✗[/red]",
+                "Runtime attack checks passed"
+                if _harness_ok
+                else f"Failed: {', '.join(_security_failures)}",
+            )
+            if not _harness_ok:
+                _doctor_failed = True
+        except Exception as _harness_error:
+            table.add_row("Security Harness", "[red]✗[/red]", f"Failed: {_harness_error}")
+            _doctor_failed = True
+
+        # A healthy local runtime is not the same as a committed release.
+        try:
+            _source_status = subprocess.run(
+                [
+                    "git", "status", "--porcelain", "--",
+                    "harness", "tools.py", "main.py", "test_p0_safety.py",
+                ],
+                cwd=base_dir,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            ).stdout.strip()
+            table.add_row(
+                "Source State",
+                "[yellow]![/yellow]" if _source_status else "[green]✓[/green]",
+                "Local changes present; Doctor is not a release proof"
+                if _source_status
+                else "Relevant security sources clean",
+            )
+        except Exception as _source_error:
+            table.add_row("Source State", "[yellow]![/yellow]", f"Unknown ({_source_error})")
         ui.console.print(table)
 
-        sys.exit(0)
+        sys.exit(1 if _doctor_failed else 0)
 
     # Instanz-ID via Startargument: --instance 3 (oder -i 3 / --instance-id 3)
     instance_id = None
@@ -348,14 +446,19 @@ def main():
         import harness as _harness
         import os as _os
         _harness.init(base_dir=_os.getcwd())
+        if _harness.settings().ignored_project_keys:
+            ui.show_info(
+                "[yellow]Untrusted project settings ignored: "
+                + ", ".join(_harness.settings().ignored_project_keys)
+                + ". Trust must be granted in ~/.sonu/settings.json.[/yellow]"
+            )
         # Apply harness settings to UI if yolo is set in settings
         if _harness.settings().get("yolo"):
             ui.set_yolo(True)
-        # Start scheduler daemon
-        from harness.scheduler import start_daemon as _start_sched
-        _start_sched()
+        # Scheduling remains exclusively in the canonical external orchestrator.
     except Exception as _he:
-        pass  # harness failure must never block startup
+        ui.show_error(f"Sicherheits-Harness konnte nicht initialisiert werden: {_he}")
+        sys.exit(2)
 
     try:
         # Standardmodell
@@ -604,7 +707,7 @@ def main():
                     new_model = parts[1].strip()
                     with ui.show_spinner(f"Wechsle zu Modell '{new_model}'..."):
                         try:
-                            client.set_model(new_model)
+                            client.set_model(new_model, manual=True)
                             ui.show_info(f"Erfolgreich zu Modell [bold cyan]{new_model}[/bold cyan] gewechselt!")
                         except Exception as e:
                             ui.show_error(f"Modellwechsel fehlgeschlagen: {str(e)}")
@@ -646,7 +749,7 @@ def main():
                     ui.show_info(f"Aktiver Provider: [bold cyan]gemini[/bold cyan] | Modell: {client.model_name}")
                 else:
                     new_model = parts[1].strip()
-                    client.set_model(new_model)
+                    client.set_model(new_model, manual=True)
                     ui.show_info(f"Modell gewechselt zu: [bold]{new_model}[/bold]")
                 continue
 
@@ -770,51 +873,11 @@ def main():
 
             elif cmd.startswith("/schedule") or cmd.startswith("/cron"):
                 ui.stop_thinking()
-                from harness.scheduler import add_job, remove_job, load_jobs, toggle_job, notify
-                parts = cmd.split(maxsplit=3)
-                subcmd = parts[1] if len(parts) > 1 else "list"
-                if subcmd == "list":
-                    jobs = load_jobs()
-                    if not jobs:
-                        ui.show_info("Keine geplanten Jobs.")
-                    else:
-                        print("\nGeplante Jobs:")
-                        for j in jobs:
-                            status = "[green]ON[/green]" if j.get("enabled") else "[red]OFF[/red]"
-                            last = j.get("last_run", "nie")[:19] if j.get("last_run") else "nie"
-                            print(f"  [{j['id']}] {j['name']} | cron: {j['cron']} | last: {last} | {status}")
-                            print(f"       prompt: {j['prompt'][:80]}")
-                        print()
-                elif subcmd == "add" and len(parts) >= 4:
-                    # /schedule add "name" "0 8 * * *" "prompt text"
-                    name_part = parts[1] if len(parts) > 1 else "job"
-                    # Re-parse: /schedule add <name> <cron> <prompt>
-                    rest = cmd[len("/schedule add "):].strip() if cmd.startswith("/schedule") else cmd[len("/cron add "):].strip()
-                    fields = rest.split("|")
-                    if len(fields) >= 3:
-                        jname, jcron, jprompt = fields[0].strip(), fields[1].strip(), fields[2].strip()
-                        j = add_job(jname, jcron, jprompt)
-                        ui.show_info(f"Job [{j['id']}] '{jname}' erstellt. Cron: {jcron}")
-                    else:
-                        ui.show_error("Format: /schedule add <name> | <cron> | <prompt>\nBeispiel: /schedule add nightly | 0 2 * * * | Optimiere alle Logs")
-                elif subcmd == "remove" and len(parts) > 2:
-                    ok = remove_job(int(parts[2]))
-                    print("OK: Gelöscht." if ok else "FEHLER: Job nicht gefunden.")
-                elif subcmd in ("enable", "disable") and len(parts) > 2:
-                    ok = toggle_job(int(parts[2]), subcmd == "enable")
-                    print(f"OK: Job {parts[2]} {'aktiviert' if subcmd == 'enable' else 'deaktiviert'}." if ok else "FEHLER: Job nicht gefunden.")
-                elif subcmd == "test":
-                    notify("Gemini Benachrichtigung", "Test-Benachrichtigung erfolgreich!")
-                    ui.show_info("Test-Benachrichtigung gesendet.")
-                else:
-                    ui.show_info("[bold]Schedule Befehle:[/bold]\n"
-                                 "  /schedule list\n"
-                                 "  /schedule add <name> | <cron> | <prompt>\n"
-                                 "  /schedule remove <id>\n"
-                                 "  /schedule enable <id>\n"
-                                 "  /schedule disable <id>\n"
-                                 "  /schedule test\n"
-                                 "\nCron-Spezialwerte: @hourly @daily @weekly @reboot")
+                ui.show_info(
+                    "[yellow]Der unsichere lokale Sonu-Scheduler ist deaktiviert.[/yellow]\n"
+                    "Zeitpläne werden ausschließlich über den freigabepflichtigen "
+                    "Jules-Orchestrator verwaltet; Sonu erstellt oder aktiviert hier keine Jobs."
+                )
                 continue
 
             elif cmd.startswith("/plan"):

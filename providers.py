@@ -27,7 +27,9 @@ PROVIDERS = {
         "kind": "openai",
         "env_var": "OPENROUTER_API_KEY",
         "base_url": "https://openrouter.ai/api/v1",
-        "default_model": "meta-llama/llama-3.3-70b-instruct:free",
+        # Live gegen /api/v1/models verifiziert (2026-07-29). Das vorherige
+        # Modell ist nicht mehr gelistet und erzeugte 404.
+        "default_model": "nvidia/nemotron-3-super-120b-a12b:free",
     },
     "xai": {
         "label": "xAI (Grok)",

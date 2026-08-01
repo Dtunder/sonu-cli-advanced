@@ -12,6 +12,7 @@ import re
 import time
 import concurrent.futures
 import json
+from pathlib import Path
 
 class LazyTypesProxy:
     def __getattr__(self, name):
@@ -25,6 +26,159 @@ _DEFAULT_TIMEOUT = 120
 # run_shell result cache: cmd_hash -> (timestamp, result)
 _shell_cache: dict = {}
 _SHELL_CACHE_TTL = 30  # seconds
+
+_SENSITIVE_DIR_NAMES = frozenset({
+    ".ssh",
+    ".aws",
+    ".azure",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".terraform.d",
+    ".pulumi",
+    ".cargo",
+    ".m2",
+    ".gradle",
+    ".nuget",
+    ".sonu",
+    ".codex",
+    ".claude",
+    ".gemini",
+    ".git",
+})
+_SENSITIVE_FILE_NAMES = frozenset({
+    ".env",
+    ".envrc",
+    ".gemini_keys",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "_netrc",
+    ".dockercfg",
+    ".git-credentials",
+    ".gitconfig",
+    ".htpasswd",
+    ".vault-token",
+    "auth.json",
+    "credentials",
+    "credentials.json",
+    "credentials.tfrc.json",
+    "application_default_credentials.json",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+    "pip.conf",
+    "pip.ini",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+})
+_SENSITIVE_PATH_SEQUENCES = (
+    (".config", "gh"),
+    (".config", "gcloud"),
+    (".config", "hub"),
+    (".config", "op"),
+    (".config", "pypoetry"),
+    (".config", "rclone"),
+    (".config", "sentry"),
+    (".config", "stripe"),
+    (".local", "share", "keyrings"),
+)
+_SENSITIVE_EXTENSIONS = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ovpn")
+
+
+def _contains_path_sequence(parts: tuple[str, ...], sequence: tuple[str, ...]) -> bool:
+    width = len(sequence)
+    return any(parts[index:index + width] == sequence for index in range(len(parts) - width + 1))
+
+
+def _is_delegated_job() -> bool:
+    return (
+        os.environ.get("SONU_DELEGATED_JOB") == "1"
+        or bool(os.environ.get("SONU_DELEGATED_ALLOWED_TOOLS", "").strip())
+        or bool(os.environ.get("SONU_DELEGATED_WRITE_ROOTS", "").strip())
+        or bool(os.environ.get("SONU_DELEGATED_READ_ROOTS", "").strip())
+    )
+
+
+def _configured_roots(env_name: str, *, default_cwd: bool) -> list[Path]:
+    raw = os.environ.get(env_name, "").strip()
+    roots = [
+        Path(value).expanduser().resolve()
+        for value in (raw.split(os.pathsep) if raw else [])
+        if value.strip()
+    ]
+    if default_cwd and not roots:
+        roots.append(Path.cwd().resolve())
+    return roots
+
+
+def _resolve_model_path(value) -> Path:
+    candidate = Path(str(value or ".")).expanduser()
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    return candidate.resolve(strict=False)
+
+
+def _is_sensitive_path(path: Path) -> bool:
+    ordered_parts = tuple(part.lower() for part in path.parts)
+    lowered_parts = set(ordered_parts)
+    name = path.name.lower()
+    # On Windows, a colon inside the final component addresses an NTFS
+    # alternate data stream (for example safe.txt:secret).
+    if os.name == "nt" and ":" in name:
+        return True
+    if lowered_parts & _SENSITIVE_DIR_NAMES:
+        return True
+    if any(_contains_path_sequence(ordered_parts, sequence) for sequence in _SENSITIVE_PATH_SEQUENCES):
+        return True
+    if name == ".env.example":
+        return False
+    if name.endswith(".json") and name.startswith(("client_secret_", "service-account-", "service_account_")):
+        return True
+    return (
+        name in _SENSITIVE_FILE_NAMES
+        or name.startswith(".env.")
+        or name.endswith(_SENSITIVE_EXTENSIONS)
+    )
+
+
+def _ripgrep_sensitive_excludes() -> list[str]:
+    """Build ripgrep globs mirroring the path classifier for recursive scans."""
+    patterns = [f"!**/{name}/**" for name in sorted(_SENSITIVE_DIR_NAMES)]
+    patterns.extend(f"!**/{name}" for name in sorted(_SENSITIVE_FILE_NAMES))
+    patterns.extend(f"!**/*{extension}" for extension in _SENSITIVE_EXTENSIONS)
+    patterns.extend([
+        "!**/.env.*",
+        "!**/client_secret_*.json",
+        "!**/service-account-*.json",
+        "!**/service_account_*.json",
+    ])
+    for sequence in _SENSITIVE_PATH_SEQUENCES:
+        patterns.append(f"!**/{'/'.join(sequence)}/**")
+    args = []
+    for pattern in patterns:
+        args.extend(("--glob", pattern))
+    return args
+
+
+def _path_access_error(value, *, write: bool) -> str | None:
+    path = _resolve_model_path(value)
+    if _is_sensitive_path(path):
+        return f"FEHLER [type=sensitive_path]: Zugriff auf geschuetzten Pfad verweigert: {path.name}"
+
+    if _is_delegated_job() and write:
+        roots = _configured_roots("SONU_DELEGATED_WRITE_ROOTS", default_cwd=False)
+    elif _is_delegated_job():
+        roots = _configured_roots("SONU_DELEGATED_READ_ROOTS", default_cwd=True)
+    else:
+        roots = _configured_roots("SONU_WORKSPACE_ROOTS", default_cwd=True)
+
+    if not any(path == root or root in path.parents for root in roots):
+        scope = "delegated_scope" if _is_delegated_job() else "workspace_scope"
+        return f"FEHLER [type={scope}]: Pfad liegt ausserhalb des freigegebenen Workspace: {path}"
+    return None
 
 def _truncate(text: str) -> str:
     if len(text) > _MAX_OUTPUT:
@@ -45,6 +199,9 @@ def _clean_output(text: str) -> str:
 
 def read_file(path: str, start_line: int = None, end_line: int = None) -> str:
     """Liest den Inhalt einer Textdatei. Unterstuetzt chirurgische Reads."""
+    access_error = _path_access_error(path, write=False)
+    if access_error:
+        return access_error
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             if start_line is not None or end_line is not None:
@@ -61,6 +218,7 @@ def read_file(path: str, start_line: int = None, end_line: int = None) -> str:
 def list_dir(path: str = ".") -> str:
     """Listet Dateien und Verzeichnisse auf."""
     try:
+        path = path or "."
         entries = sorted(os.listdir(path))
         lines = []
         for name in entries:
@@ -74,6 +232,7 @@ def list_dir(path: str = ".") -> str:
 def glob_files(pattern: str, path: str = ".") -> str:
     """Findet Dateien via Glob-Pattern (z.B. '**/*.py')."""
     try:
+        path = path or "."
         files = glob.glob(os.path.join(path, pattern), recursive=True)
         if not files: return "Keine Treffer."
         files.sort(key=lambda x: os.path.getmtime(x) if os.path.isfile(x) else 0, reverse=True)
@@ -86,6 +245,7 @@ def grep_search(pattern: str, path: str = ".", context: int = 0) -> str:
     # Try ripgrep first
     try:
         rg_args = ["rg", "--line-number", "--no-heading", "--color=never", "--max-count=200"]
+        rg_args.extend(_ripgrep_sensitive_excludes())
         if context > 0:
             rg_args += ["-C", str(context)]
         rg_args += [pattern, path]
@@ -107,6 +267,8 @@ def grep_search(pattern: str, path: str = ".", context: int = 0) -> str:
             dirs[:] = [d for d in dirs if d not in skip]
             for fname in files:
                 fpath = os.path.join(root, fname)
+                if _path_access_error(fpath, write=False):
+                    continue
                 try:
                     with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
                         lines = f.readlines()
@@ -325,15 +487,82 @@ def run_shell(command: str, stream: bool = False, timeout: int = None) -> str:
 
 # --- WEB & SUCHE ---
 
+def _public_http_url_error(url: str) -> str | None:
+    """Reject non-HTTP and non-public destinations before a model-controlled fetch."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlsplit
+
+    try:
+        parsed = urlsplit(str(url))
+    except Exception:
+        return "ungueltige URL"
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return "nur http/https ist erlaubt"
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        return "Host fehlt oder URL enthaelt Zugangsdaten"
+    try:
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        addresses = {
+            item[4][0]
+            for item in socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+        }
+    except (OSError, ValueError):
+        return "Host konnte nicht sicher aufgeloest werden"
+    if not addresses:
+        return "Host lieferte keine Adresse"
+    for address in addresses:
+        try:
+            if not ipaddress.ip_address(address).is_global:
+                return "private, lokale oder reservierte Ziele sind gesperrt"
+        except ValueError:
+            return "ungueltige Zieladresse"
+    return None
+
+
 def web_fetch(url: str) -> str:
     """Ruft eine Webseite ab und extrahiert den Text."""
     import requests
     from bs4 import BeautifulSoup
+    from urllib.parse import urljoin
     try:
+        current_url = str(url)
         headers = {'User-Agent': 'Mozilla/5.0'}
-        r = requests.get(url, headers=headers, timeout=15)
+        for _ in range(6):
+            validation_error = _public_http_url_error(current_url)
+            if validation_error:
+                return f"FEHLER [type=unsafe_url]: {validation_error}"
+            r = requests.get(
+                current_url,
+                headers=headers,
+                timeout=(5, 15),
+                allow_redirects=False,
+                stream=True,
+            )
+            if r.is_redirect or r.is_permanent_redirect:
+                location = r.headers.get("location")
+                r.close()
+                if not location:
+                    return "FEHLER [type=unsafe_url]: Redirect ohne Ziel"
+                current_url = urljoin(current_url, location)
+                continue
+            break
+        else:
+            return "FEHLER [type=unsafe_url]: Zu viele Redirects"
         r.raise_for_status()
-        soup = BeautifulSoup(r.text, 'html.parser')
+        content_length = r.headers.get("content-length")
+        if content_length and int(content_length) > 2_000_000:
+            r.close()
+            return "FEHLER [type=response_too_large]: Antwort groesser als 2 MB"
+        payload = bytearray()
+        for chunk in r.iter_content(chunk_size=65536):
+            payload.extend(chunk)
+            if len(payload) > 2_000_000:
+                r.close()
+                return "FEHLER [type=response_too_large]: Antwort groesser als 2 MB"
+        encoding = r.encoding or "utf-8"
+        r.close()
+        soup = BeautifulSoup(payload.decode(encoding, errors="replace"), 'html.parser')
         for s in soup(["script", "style"]): s.decompose()
         text = soup.get_text(separator=' ', strip=True)
         return _truncate(text)
@@ -455,6 +684,10 @@ def read_many_files(include: list, exclude: list = None, recursive: bool = True)
     skipped = []
     for fpath in sorted(matched):
         rel = os.path.relpath(fpath, cwd).replace("\\", "/")
+        access_error = _path_access_error(fpath, write=False)
+        if access_error:
+            skipped.append(f"{rel} (geschuetzter Pfad)")
+            continue
         try:
             with open(fpath, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
@@ -1009,13 +1242,74 @@ def git_status() -> str:
     return run_shell("git status")
 
 def git_diff() -> str:
-    """Zeigt alle uncommitteten Änderungen im Workspace (unified diff)."""
-    return run_shell("git diff")
+    """Show unstaged changes while omitting credential-bearing paths."""
+    try:
+        names = subprocess.run(
+            ["git", "diff", "--name-only", "-z"],
+            capture_output=True,
+            timeout=30,
+        )
+        if names.returncode != 0:
+            return _truncate((names.stderr or b"").decode("utf-8", errors="replace"))
+        candidates = [
+            value.decode("utf-8", errors="replace")
+            for value in names.stdout.split(b"\0")
+            if value
+        ]
+        safe_paths = []
+        protected_paths = []
+        for value in candidates:
+            if _path_access_error(value, write=False):
+                protected_paths.append(value)
+            else:
+                safe_paths.append(value)
+        output = ""
+        if safe_paths:
+            diff = subprocess.run(
+                ["git", "diff", "--no-ext-diff", "--", *safe_paths],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+            )
+            output = (diff.stdout or "") + (diff.stderr or "")
+        if protected_paths:
+            output += (
+                "\n[Geschuetzte Diff-Pfade ausgelassen: "
+                + ", ".join(Path(value).name for value in protected_paths)
+                + "]"
+            )
+        return _truncate(output.strip() or "Keine uncommitteten Aenderungen.")
+    except Exception as error:
+        return f"FEHLER beim Lesen des Git-Diffs: {error}"
 
 def git_commit(message: str) -> str:
-    """Führt ein git commit für alle geänderten Dateien aus."""
-    run_shell("git add -A")
-    return run_shell(f'git commit -m "{message}"')
+    """Commit only changes the human already staged; never stage the worktree."""
+    try:
+        staged = subprocess.run(
+            ["git", "diff", "--cached", "--quiet"],
+            capture_output=True,
+            timeout=30,
+        )
+        if staged.returncode == 0:
+            return "ABGEBROCHEN: Keine bereits gestagten Aenderungen vorhanden."
+        if staged.returncode != 1:
+            return "FEHLER: Gestagten Git-Stand konnte nicht geprueft werden."
+        completed = subprocess.run(
+            ["git", "commit", "-m", str(message)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+        )
+        output = ((completed.stdout or "") + (completed.stderr or "")).strip()
+        return _truncate(f"[exit {completed.returncode}]\n{output or '(kein Output)'}")
+    except Exception as error:
+        return f"FEHLER beim Commit: {error}"
 
 def git_log(count: int = 5) -> str:
     """Gibt die letzten n Commits aus (Git-Historie)."""
@@ -1148,6 +1442,8 @@ def find_large_files(max_size_kb: int = 1000, path: str = ".") -> str:
             dirs[:] = [d for d in dirs if d not in skip]
             for fname in files:
                 fpath = os.path.join(root, fname)
+                if _path_access_error(fpath, write=False):
+                    continue
                 try:
                     size = os.path.getsize(fpath)
                     if size > max_bytes:
@@ -1440,10 +1736,14 @@ def mcp_call(server: str, tool: str, args_json: str = "{}") -> str:
         return f"FEHLER: {e}"
 
 
+# Enforced at schema construction and dispatch so no provider path can expose
+# credential-bearing environment variables to a model.
+_STATIC_DENY_TOOLS = frozenset({"env_get", "env_set"})
+
 _REG = {
     "read_file": {"f": read_file, "s": True, "d": "Liest eine Datei. start_line/end_line angeben, um gezielt einen Bereich zu lesen (vorher grep_search, um die Zeilen zu finden). Ganze grosse Dateien nur lesen, wenn fuer Korrektheit noetig.", "p": {"path": "Pfad", "start_line": "Start (int)", "end_line": "Ende (int)"}, "r": ["path"]},
     "remember": {"f": remember, "s": True, "d": "Working-Memory: merkt sich eine kurze Erkenntnis/Entscheidung fuer den aktuellen Task. Nutze es, sobald du etwas Wichtiges findest (Pfad, Wert, Ursache), das du spaeter brauchst — so vergisst du nicht, was du herausgefunden hast.", "p": {"note": "Kurze Notiz"}, "r": ["note"]},
-    "run_tests": {"f": run_tests, "s": True, "d": "Fuehrt Python-Tests aus (pytest, oder direkt eine .py-Testdatei) und gibt das Ergebnis zurueck. Nutze es, um VERHALTEN zu verifizieren (nicht nur Syntax), bevor du 'fertig' sagst. path optional.", "p": {"path": "Testdatei oder Verzeichnis (optional)"}, "r": []},
+    "run_tests": {"f": run_tests, "s": False, "d": "Fuehrt Python-Tests aus (pytest, oder direkt eine .py-Testdatei) und gibt das Ergebnis zurueck. Nutze es, um VERHALTEN zu verifizieren (nicht nur Syntax), bevor du 'fertig' sagst. path optional.", "p": {"path": "Testdatei oder Verzeichnis (optional)"}, "r": []},
     "mcp_list": {"f": mcp_list, "s": True, "d": "Listet konfigurierte MCP-Server (Model Context Protocol) und ihre Tools. Erweitert Sonu um beliebige externe Tool-Server (SONU_MCP_CONFIG).", "p": {}, "r": []},
     "mcp_call": {"f": mcp_call, "s": False, "d": "Ruft ein Tool eines MCP-Servers auf (zuerst mcp_list fuer Server-/Toolnamen). args_json = JSON-Objekt der Argumente.", "p": {"server": "Servername", "tool": "Toolname", "args_json": "JSON-Objekt"}, "r": ["server", "tool"]},
     "list_dir": {"f": list_dir, "s": True, "d": "Listet Verzeichnis auf.", "p": {"path": "Pfad"}, "r": []},
@@ -1458,11 +1758,11 @@ _REG = {
     "update_topic": {"f": update_topic, "s": True, "d": "Aktualisiert Kapitel im UI.", "p": {"title": "Titel", "summary": "Inhalt", "strategic_intent": "Ziel"}, "r": ["title", "summary"]},
     "ask_user": {"f": ask_user, "s": False, "d": "Fragt Nutzer nach Feedback.", "p": {"question": "Frage"}, "r": ["question"]},
     "delegate_to_subagent": {"f": delegate_to_subagent, "s": False, "d": "Delegiert eine abgegrenzte Teilaufgabe an einen Spezial-Subagenten: investigator (tiefe Analyse/Suche), generalist (allg. Ausfuehrung), architect (Design/Struktur). Fuer fokussierte oder parallele Teilarbeit.", "p": {"agent_name": "investigator|generalist|architect", "prompt": "Aufgabe"}, "r": ["agent_name", "prompt"]},
-    "run_python": {"f": run_python, "s": True, "d": "Führt Python-Code aus. Für Berechnungen, Datenanalyse, schnelle Tests. Kein Filesystem-Zugriff nötig.", "p": {"code": "Python-Code als String"}, "r": ["code"]},
+    "run_python": {"f": run_python, "s": False, "d": "Führt Python-Code aus. Für Berechnungen, Datenanalyse, schnelle Tests.", "p": {"code": "Python-Code als String"}, "r": ["code"]},
     "patch_file": {"f": patch_file, "s": False, "d": "Wendet unified-diff Patch auf Datei an. Besser als replace bei mehreren Änderungen.", "p": {"path": "Dateipfad", "patch": "unified-diff Patch"}, "r": ["path", "patch"]},
     "edit_many": {"f": edit_many, "s": False, "d": "Batch-Edit: Mehrere chirurgische Edits auf verschiedene Dateien in EINER Aktion. edits_json: JSON-Array von {path, old_string, new_string}. Jeder old_string muss eindeutig sein (verbatim aus read_file, inkl. Einrueckung); bei Whitespace-Abweichung greift Fuzzy-Fallback. Atomar: erst alle validieren, dann alle anwenden — schlaegt EIN Edit fehl, bricht alles ab.", "p": {"edits_json": "JSON-Array von {path, old_string, new_string} Objekten"}, "r": ["edits_json"]},
     "read_pdf": {"f": read_pdf, "s": True, "d": "Liest Text aus einer PDF-Datei. pages z.B. '1-5' oder '3'. Max 20 Seiten ohne pages.", "p": {"path": "Pfad zur PDF-Datei", "pages": "Seitenbereich z.B. '1-5'"}, "r": ["path"]},
-    "read_image": {"f": read_image, "s": True, "d": "Analysiert Bild via Gemini Vision: Screenshots, Diagramme, UI-Mockups, Code-Fotos.", "p": {"path": "Pfad zur Bilddatei (jpg/png/gif/webp)", "question": "Was soll analysiert werden?"}, "r": ["path"]},
+    "read_image": {"f": read_image, "s": False, "d": "Analysiert Bild via Gemini Vision: Screenshots, Diagramme, UI-Mockups, Code-Fotos.", "p": {"path": "Pfad zur Bilddatei (jpg/png/gif/webp)", "question": "Was soll analysiert werden?"}, "r": ["path"]},
     "notebook_read": {"f": notebook_read, "s": True, "d": "Liest Jupyter Notebook (.ipynb): alle Zellen und Outputs.", "p": {"path": "Pfad zum .ipynb Notebook"}, "r": ["path"]},
     "read_many_files": {"f": read_many_files, "s": True, "d": "Liest mehrere Dateien via Glob-Pattern gleichzeitig und gibt alle Inhalte konkateniert zurück. Ideal für schnelle Codebase-Übersicht.", "p": {"include": "Liste von Glob-Patterns z.B. ['src/**/*.py', 'README.md']", "exclude": "Optionale Ausschluss-Patterns", "recursive": "Rekursiv suchen (bool, default true)"}, "r": ["include"]},
     "write_todos": {"f": write_todos, "s": True, "d": "Setzt die komplette Todo-Liste für die aktuelle Aufgabe. status: pending|in_progress|completed|cancelled|blocked. Max 1 in_progress.", "p": {"todos": "Liste von {description: str, status: str} Objekten"}, "r": ["todos"]},
@@ -1484,7 +1784,7 @@ _REG = {
     "get_git_log": {"f": git_log, "s": True, "d": "Gibt die letzten n Commits aus (Git-Historie).", "p": {"count": "Anzahl der Commits (int)"}, "r": []},
     "get_git_branch_and_commits": {"f": get_git_branch_and_commits, "s": True, "d": "Gibt den aktuellen Git-Branch und die letzten Commits zurück.", "p": {}, "r": []},
     "get_system_metrics": {"f": get_system_metrics, "s": True, "d": "Gibt CPU-, Speicher- und Festplattenauslastung des Systems zurück.", "p": {}, "r": []},
-    "port_scanner": {"f": port_scanner, "s": True, "d": "Scannt einen Host auf offene Ports. ports_list z.B. '80,443,3000'.", "p": {"host": "IP oder Domain", "ports_list": "Kommaseparierte Liste von Ports"}, "r": ["host"]},
+    "port_scanner": {"f": port_scanner, "s": False, "d": "Scannt einen Host auf offene Ports. ports_list z.B. '80,443,3000'.", "p": {"host": "IP oder Domain", "ports_list": "Kommaseparierte Liste von Ports"}, "r": ["host"]},
     "regex_replace": {"f": regex_replace, "s": False, "d": "Ersetzt Textstellen in einer Datei basierend auf einem regulären Ausdruck.", "p": {"path": "Dateipfad", "pattern": "Regex-Suchmuster", "replacement": "Ersetzungstext"}, "r": ["path", "pattern", "replacement"]},
     "env_set": {"f": env_set, "s": False, "d": "Setzt einen Wert in der lokalen .env-Datei.", "p": {"key": "Variablenname", "value": "Wert"}, "r": ["key", "value"]},
     "env_get": {"f": env_get, "s": True, "d": "Liest einen Wert aus der lokalen .env-Datei aus.", "p": {"key": "Variablenname"}, "r": ["key"]},
@@ -1504,19 +1804,178 @@ _REG = {
     "consolidate_file_ops": {"f": consolidate_file_ops, "s": True, "d": "Führt mehrere Dateioperationen (read, grep, exists, list) in einem Aufruf aus. ops_json: JSON-Array von {op, path, ...} Objekten.", "p": {"ops_json": "JSON-Array von Operationen"}, "r": ["ops_json"]},
 }
 
+_DELEGATED_PATH_TOOLS = {
+    "patch_file": ("path",),
+    "prettify_json": ("path",),
+    "regex_replace": ("path",),
+    "replace": ("path",),
+    "run_tests": ("path",),
+    "write_file": ("path",),
+}
+
+
+def _delegated_tool_allowed(name):
+    if not _is_delegated_job():
+        return True
+    raw = os.environ.get("SONU_DELEGATED_ALLOWED_TOOLS", "").strip()
+    if not raw:
+        return True
+    return name in {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _delegated_write_paths(name, args):
+    if name == "edit_many":
+        try:
+            edits = json.loads((args or {}).get("edits_json", "[]"))
+        except Exception:
+            return []
+        return [edit.get("path", "") for edit in edits if isinstance(edit, dict)]
+    paths = []
+    for key in _DELEGATED_PATH_TOOLS.get(name, ()):
+        value = (args or {}).get(key, "")
+        paths.append(value or os.getcwd())
+    return paths
+
+
+def _delegated_path_allowed(value):
+    roots_raw = os.environ.get("SONU_DELEGATED_WRITE_ROOTS", "").strip()
+    if not roots_raw:
+        return False
+    candidate = Path(value).expanduser()
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    candidate = candidate.resolve()
+    for raw_root in roots_raw.split(os.pathsep):
+        if not raw_root:
+            continue
+        root = Path(raw_root).expanduser().resolve()
+        if candidate == root or root in candidate.parents:
+            return True
+    return False
+
+
+def _delegated_scope_error(name, args):
+    if not _is_delegated_job():
+        return None
+    for value in _delegated_write_paths(name, args):
+        if not _delegated_path_allowed(value):
+            return (
+                f"FEHLER [type=delegated_scope tool={name}]: "
+                f"Schreibziel liegt ausserhalb des freigegebenen Scopes: {value}"
+            )
+    return None
+
+
+_READ_PATH_ARGS = {
+    "read_file": ("path",),
+    "list_dir": ("path",),
+    "glob_files": ("path",),
+    "grep_search": ("path",),
+    "code_map": ("path",),
+    "read_pdf": ("path",),
+    "read_image": ("path",),
+    "notebook_read": ("path",),
+    "find_large_files": ("path",),
+    "batch_grep_search": ("path",),
+    "view_ast_skeleton": ("path",),
+    "analyze_python_imports": ("path",),
+    "create_tarball": ("source_dir",),
+}
+
+_WRITE_PATH_ARGS = {
+    "patch_file": ("path",),
+    "prettify_json": ("path",),
+    "minify_json": ("path",),
+    "regex_replace": ("path",),
+    "replace": ("path",),
+    "write_file": ("path",),
+    "create_tarball": ("output_tar",),
+}
+
+
+def _filesystem_scope_error(name, args):
+    args = args or {}
+    checks = []
+    for key in _READ_PATH_ARGS.get(name, ()):
+        checks.append((args.get(key, "."), False))
+    for key in _WRITE_PATH_ARGS.get(name, ()):
+        checks.append((args.get(key, "."), True))
+
+    if name == "run_tests":
+        checks.append((args.get("path") or ".", False))
+    elif name == "edit_many":
+        try:
+            edits = json.loads(args.get("edits_json", "[]"))
+        except Exception:
+            edits = []
+        checks.extend((item.get("path", "."), True) for item in edits if isinstance(item, dict))
+    elif name == "consolidate_file_ops":
+        try:
+            operations = json.loads(args.get("ops_json", "[]"))
+        except Exception:
+            operations = []
+        checks.extend((item.get("path", "."), False) for item in operations if isinstance(item, dict))
+    elif name == "read_many_files":
+        includes = args.get("include", [])
+        if isinstance(includes, str):
+            try:
+                includes = json.loads(includes)
+            except Exception:
+                includes = [includes]
+        checks.extend((pattern, False) for pattern in (includes or []))
+    elif name == "glob_files":
+        checks.append((Path(str(args.get("path") or ".")) / str(args.get("pattern") or "*"), False))
+
+    for value, write in checks:
+        error = _path_access_error(value, write=write)
+        if error:
+            return error
+    return None
+
+
 def get_tool_object():
     decls = []
     for name, i in _REG.items():
+        if name in _STATIC_DENY_TOOLS or not _delegated_tool_allowed(name):
+            continue
         props = {k: _int(v) if "(int)" in v else _str(v) for k, v in i["p"].items()}
         decls.append(types.FunctionDeclaration(name=name, description=i["d"], parameters=_schema(props, i["r"])))
     return types.Tool(function_declarations=decls)
 
 def is_safe(name): return _REG.get(name, {}).get("s", False)
 
+
+def permission_decision(name, args, *, yolo=False):
+    """Return the centralized fail-closed harness decision for any provider path."""
+    try:
+        import harness
+        return harness.permissions().check(name, is_safe(name), args or {}, yolo=yolo)
+    except Exception:
+        return "deny"
+
 def dispatch(name, args):
     if name not in _REG:
         return (f"FEHLER [type=unknown_tool tool={name}]: Unbekanntes Tool.\n"
                 "HINWEIS: Nutze nur registrierte Tools; pruefe den exakten Namen.")
+    if name in _STATIC_DENY_TOOLS:
+        return (
+            f"FEHLER [type=static_deny tool={name}]: "
+            "Credential-Umgebungen sind nicht per Agent-Tool zugreifbar."
+        )
+    missing = [key for key in _REG[name]["r"] if key not in (args or {})]
+    if missing:
+        return (
+            f"FEHLER [type=bad_args tool={name}]: "
+            f"Fehlende Pflichtargumente: {', '.join(missing)}"
+        )
+    if not _delegated_tool_allowed(name):
+        return (
+            f"FEHLER [type=delegated_tool_denied tool={name}]: "
+            "Tool ist fuer diesen begrenzten Sonu-Job nicht freigegeben."
+        )
+    scope_error = _delegated_scope_error(name, args) or _filesystem_scope_error(name, args)
+    if scope_error:
+        return scope_error
     try:
         # Konvertiere string booleans ("true"/"false") zu echten booleans
         clean = {}
@@ -1525,7 +1984,19 @@ def dispatch(name, args):
                 clean[k] = v.lower() == "true"
             else:
                 clean[k] = v
+        try:
+            import harness
+            harness.hooks().pre_tool(name, clean)
+        except Exception as hook_error:
+            return (
+                f"FEHLER [type=pre_tool_hook tool={name}]: "
+                f"Sicherheits-Hook hat die Ausfuehrung blockiert: {hook_error}"
+            )
         result = _REG[name]["f"](**clean)
+        try:
+            harness.hooks().post_tool(name, clean, str(result))
+        except Exception:
+            pass
         # Zentrale Kappung: jedes Tool-Ergebnis deckeln (idempotent zu per-Tool _truncate),
         # damit auch nicht-truncatende Tools die History nicht aufblaehen.
         return _truncate(result) if isinstance(result, str) else result
@@ -1547,6 +2018,8 @@ def dispatch(name, args):
 def get_openai_tools():
     out = []
     for name, i in _REG.items():
+        if name in _STATIC_DENY_TOOLS or not _delegated_tool_allowed(name):
+            continue
         props = {k: {"type": "integer" if "(int)" in v else "string", "description": v} for k, v in i["p"].items()}
         out.append({"type": "function", "function": {
             "name": name, "description": i["d"], 

@@ -34,7 +34,7 @@ def test_critical_also_throttles():
     os.environ["ROUTE_MODEL_COMPLEX"] = "gemini-2.5-pro"
     qd = _qd()
     qd._budget_status = lambda: "critical"
-    assert qd.route_task(COMPLEX) == "gemini-3.5-flash"
+    assert qd.route_task(COMPLEX) == "gemini-3.5-flash-lite"
     _clear_env()
 
 

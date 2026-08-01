@@ -11,4 +11,4 @@ if not exist "%~dp0.env" (
     )
 )
 
-"C:\Users\user\AppData\Local\Python\pythoncore-3.14-64\python.exe" "%~dp0main.py" --yolo %*
+"C:\Users\user\AppData\Local\Python\pythoncore-3.14-64\python.exe" "%~dp0main.py" %*

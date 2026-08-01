@@ -11,6 +11,7 @@ import sys
 import re
 import math
 from datetime import datetime
+from typing import Optional
 
 # A small list of common English and German stopwords to improve TF-IDF relevance
 STOPWORDS = {

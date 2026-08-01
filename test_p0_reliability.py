@@ -3,7 +3,15 @@ Testet NUR reine tools.py-Funktionen (kein LLM, keine Keys noetig).
 Run: python test_p0_reliability.py
 """
 import os, tempfile
+import sys
 import tools
+
+if __name__ != "__main__":
+    import pytest
+    pytest.skip(
+        "Standalone reliability script; run with python test_p0_reliability.py",
+        allow_module_level=True,
+    )
 
 _fails = []
 def check(name, cond):

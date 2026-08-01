@@ -1,5 +1,7 @@
 google-genai
 openai
+httpx
+requests
 rich
 prompt_toolkit
 python-dotenv

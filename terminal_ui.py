@@ -25,7 +25,8 @@ _TOOL_ICONS = {
 class TerminalUI:
     def __init__(self):
         self.console = Console()
-        self.yolo = True
+        self.yolo = False
+        self._thinking_active = False
 
     def show_agent_status(self, action_description):
         self.console.print(f"[dim]  {action_description}[/dim]")
@@ -51,21 +52,29 @@ class TerminalUI:
         return self.console.status(f"[dim]{message}[/dim]", spinner="dots")
 
     def start_thinking(self, message="Denke nach..."):
+        if self._thinking_active:
+            return
+        self._thinking_active = True
         clean = message.replace("[yellow]", "").replace("[/yellow]", "").replace("[dim]", "").replace("[/dim]", "")
-        self.console.print(f"[dim]⠋ {clean}[/dim]")
+        self.console.print(f"[dim]... {clean}[/dim]")
 
     def update_status(self, message):
         clean = message.replace("[yellow]", "").replace("[/yellow]", "").replace("[dim]", "").replace("[/dim]", "")
         self.console.print(f"[dim]  {clean}[/dim]")
 
     def stop_thinking(self):
-        pass  # kein persistenter spinner — nichts zu stoppen
+        self._thinking_active = False
 
     def _pause_thinking(self):
-        pass
+        self._thinking_active = False
 
     def _resume_thinking(self):
-        pass
+        self.start_thinking()
+
+    def show_agent_thought(self, text):
+        """Kompatible Zwischenstatus-Ausgabe für OpenAI-kompatible Provider."""
+        if text:
+            self.show_agent_status(text)
 
     def display_response(self, text):
         self.console.print()

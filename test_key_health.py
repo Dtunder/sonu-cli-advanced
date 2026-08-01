@@ -8,7 +8,7 @@ from cooldown_store import CooldownStore, HEALTH_NEUTRAL
 from sonu_client import KeyPool, ModelKeyPool
 
 M = "gemini-3.5-flash"
-M2 = "gemini-2.5-flash"
+M2 = "gemini-2.5-pro"
 
 
 def _store(n=3):
@@ -86,6 +86,7 @@ def test_model_fallback_when_current_exhausted():
     for i in range(3):                        # alle Zellen des aktuellen Modells tages-erschoepft
         mkp.mark_cell_daily_exhausted(i)
     ki, model = mkp.find_best_cell()
+    print(f"DEBUG: model={model}, M2={M2}")
     assert model == M2                        # auf Fallback-Modell ausgewichen
     assert kp.is_available(ki)
 

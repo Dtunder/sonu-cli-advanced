@@ -433,7 +433,8 @@ class SonuClient:
         {"provider": "gemini", "model": "gemini-3.5-flash"},
         {"provider": "xai", "model": "grok-3-mini"},
         {"provider": "groq", "model": "llama-3.3-70b-versatile"},
-        {"provider": "openrouter", "model": "meta-llama/llama-3.3-70b-instruct:free"},
+        {"provider": "openrouter", "model": "nvidia/nemotron-3-super-120b-a12b:free"},
+        {"provider": "openrouter", "model": "moonshotai/kimi-k3", "paid": True},
         {"provider": "huggingface", "model": "meta-llama/Llama-3.3-70B-Instruct"},
         {"provider": "gemini", "model": "gemini-2.5-flash"},
         {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
@@ -447,6 +448,11 @@ class SonuClient:
     # Backoff wie Gemini CLI retry.ts: initialDelay=5s, max=30s, exponentiell
     BACKOFF = [5, 10, 20, 30]
 
+    @staticmethod
+    def _slot_is_allowed(slot: dict) -> bool:
+        """Keep paid models out of automatic routing unless explicitly enabled."""
+        return not slot.get("paid") or os.getenv("SONU_ALLOW_PAID_K3_FALLBACK", "0") == "1"
+
     def _find_next_available_unified_slot(self, start_from=0):
         """Findet den naechsten konfigurierten und freien Slot im Unified Pool."""
         import providers
@@ -454,6 +460,8 @@ class SonuClient:
         for i in range(n):
             idx = (start_from + i) % n
             slot = self.UNIFIED_MODEL_POOL[idx]
+            if not self._slot_is_allowed(slot):
+                continue
             prov = slot["provider"]
             model = slot["model"]
             
@@ -496,29 +504,33 @@ class SonuClient:
 
         self.provider = "gemini"
         self.oa_agents = {}
+        self.model_manually_set = False
 
-        self.model_name = model_name or os.getenv("GEMINI_MODEL")
-        if not self.model_name:
-            first_idx = self._find_next_available_unified_slot(0)
-            if first_idx is not None:
-                self.provider = self.UNIFIED_MODEL_POOL[first_idx]["provider"]
-                self.model_name = self.UNIFIED_MODEL_POOL[first_idx]["model"]
-            else:
-                self.provider = "gemini"
-                self.model_name = self.MODEL_CHAIN[0]
+        env_model = os.getenv("GEMINI_MODEL")
+        if model_name:
+            self.model_name = model_name
+            self.model_manually_set = True
+        elif env_model:
+            self.model_name = env_model
+            self.model_manually_set = True
         else:
-            self.provider = "gemini"
-            for slot in self.UNIFIED_MODEL_POOL:
-                if slot["model"] == self.model_name:
-                    self.provider = slot["provider"]
-                    break
+            self.model_name = "gemini-3.5-flash"
+            self.model_manually_set = False
 
-        self._model_pool = ModelKeyPool(self._pool, self.model_name if self.provider == "gemini" else "gemini-2.5-pro")
+        # Resolve provider
+        for slot in self.UNIFIED_MODEL_POOL:
+            if slot["model"] == self.model_name:
+                self.provider = slot["provider"]
+                break
+
+        self._model_pool = ModelKeyPool(self._pool, self.model_name)
         self._pool.pick_first_available()
 
         self._client = None
         self._chat = None
         self._current_key_index = -1
+        self.response_schema = None
+        self.response_mime_type = None
 
 
 
@@ -805,7 +817,9 @@ class SonuClient:
             if next_avail is not None:
                 slot = self.UNIFIED_MODEL_POOL[next_avail]
                 ui.show_error(f"Aktiver Slot {self.provider} ({self.model_name}) im Cooldown/nicht konfiguriert. Wechsel zu {slot['provider']} ({slot['model']})")
-                self.set_provider(slot["provider"])
+                ok, message = self.set_provider(slot["provider"])
+                if not ok:
+                    raise RuntimeError(message)
                 self.set_model(slot["model"])
             else:
                 ui.show_error("Alle Provider/Modelle im Unified Pool sind erschöpft oder nicht konfiguriert!")
@@ -898,10 +912,11 @@ class SonuClient:
             except Exception:
                 pass
 
-            suggested_model = self._quota_diet.route_task(user_input)
-            if suggested_model != self.model_name:
-                ui.update_status(f"ROUTING -> {suggested_model}")
-                self.set_model(suggested_model)
+            if not getattr(self, "model_manually_set", False):
+                suggested_model = self._quota_diet.route_task(user_input)
+                if suggested_model != self.model_name:
+                    ui.update_status(f"ROUTING -> {suggested_model}")
+                    self.set_model(suggested_model, manual=False)
 
         # Tool-less mode for pure knowledge queries (saves ~500 tokens)
         try:
@@ -1060,7 +1075,13 @@ class SonuClient:
                             continue
                         _seen_pp.add(_sig)
                         if _tools.is_safe(_fc.name):
-                            _safe_fcs.append((_sig, _fc))
+                            _decision = _tools.permission_decision(
+                                _fc.name,
+                                dict(_fc.args) if _fc.args else {},
+                                yolo=self._yolo,
+                            )
+                            if _decision == "allow":
+                                _safe_fcs.append((_sig, _fc))
                     if len(_safe_fcs) >= 2:
                         from concurrent.futures import ThreadPoolExecutor
 
@@ -1118,11 +1139,21 @@ class SonuClient:
                 _precomp = _parallel_results.get(call_sig)
                 if _precomp is not None:
                     result = _precomp
-                elif not self._yolo and not _tools.is_safe(name):
-                    answer = ui.confirm_action(name, args)
-                    result = _tools.dispatch(name, enriched_args) if answer else "[Abgelehnt vom Nutzer]"
                 else:
-                    result = _tools.dispatch(name, enriched_args)
+                    # Centralize the decision here so static denies still hold
+                    # in YOLO mode and normal interactive confirmation remains
+                    # unchanged for unsafe tools.
+                    decision = _tools.permission_decision(
+                        name, enriched_args, yolo=self._yolo
+                    )
+
+                    if decision == "deny":
+                        result = "[Abgelehnt durch Sonu-Sicherheitsrichtlinie]"
+                    elif decision == "ask":
+                        answer = ui.confirm_action(name, args)
+                        result = _tools.dispatch(name, enriched_args) if answer else "[Abgelehnt vom Nutzer]"
+                    else:
+                        result = _tools.dispatch(name, enriched_args)
 
                 # Post-Tool: Linter + Telemetry-Slicing
                 try:
@@ -1339,7 +1370,12 @@ class SonuClient:
         if next_idx is not None:
             slot = self.UNIFIED_MODEL_POOL[next_idx]
             ui.show_error(f"Fallback im Unified Pool: Wechsel von {self.provider} ({self.model_name}) auf {slot['provider']} ({slot['model']})...")
-            self.set_provider(slot["provider"])
+            ok, message = self.set_provider(slot["provider"])
+            if not ok:
+                self._model_pool._store.mark_cell(0, slot["model"], "auth", 300.0)
+                return self._handle_unified_pool_fallback(
+                    user_input, ui, max_steps, final_prompt, RuntimeError(message)
+                )
             self.set_model(slot["model"])
             return self.run_agent_turn(user_input, ui, max_steps, final_prompt)
         if self._yolo:
@@ -1377,28 +1413,34 @@ class SonuClient:
             return False, f"Kein API Key gefunden fuer {name}. Setze {env_var} in .env"
 
         old_provider = getattr(self, "provider", "gemini")
+        old_model = self.model_name
         old_history = self.get_history()
-
-        self.provider = name
-        self.model_name = prov_info["default_model"]
+        old_openai_messages = []
+        if old_provider != "gemini" and old_provider in self.oa_agents:
+            old_openai_messages = list(self.oa_agents[old_provider].messages)
 
         if prov_info["kind"] == "openai":
             if name not in self.oa_agents:
                 try:
                     from openai_agent import OpenAICompatibleAgent
-                    self.oa_agents[name] = OpenAICompatibleAgent(name, self.model_name, self)
+                    self.oa_agents[name] = OpenAICompatibleAgent(
+                        name, prov_info["default_model"], self
+                    )
                 except Exception as e:
-                    self.provider = old_provider
                     return False, f"Fehler beim Initialisieren von {name}: {e}"
-            else:
-                self.oa_agents[name].model = self.model_name
-                self.oa_agents[name]._build_system_message()
 
             if old_provider == "gemini" and old_history:
                 try:
                     self.oa_agents[name].sync_history(old_history)
                 except Exception:
                     pass
+            elif old_provider != "gemini" and old_provider != name and old_openai_messages:
+                self.oa_agents[name].sync_openai_history(old_openai_messages)
+
+            self.provider = name
+            self.model_name = prov_info["default_model"]
+            self.oa_agents[name].model = self.model_name
+            self.oa_agents[name]._build_system_message()
 
         elif prov_info["kind"] == "gemini":
             gemini_history = []
@@ -1409,21 +1451,38 @@ class SonuClient:
                     if msg["role"] == "system":
                         continue
                     role = "user" if msg["role"] == "user" else "model"
+                    content = msg.get("content") or ""
                     gemini_history.append(
                         gtypes.Content(
                             role=role,
-                            parts=[gtypes.Part.from_text(text=msg["content"])]
+                            parts=[gtypes.Part.from_text(text=str(content))]
                         )
                     )
-            
-            self._ensure_client()
-            self.reset_chat(history=gemini_history or old_history)
 
+            try:
+                self.provider = name
+                self.model_name = prov_info["default_model"]
+                self._client = None
+                self._chat = None
+                self._current_key_index = -1
+                self._ensure_client()
+                self.reset_chat(history=gemini_history or old_history)
+            except Exception as e:
+                self.provider = old_provider
+                self.model_name = old_model
+                return False, f"Fehler beim Initialisieren von {name}: {e}"
+
+        self._model_pool = ModelKeyPool(self._pool, self.model_name)
         return True, f"Provider gewechselt zu {name}. Standardmodell: {self.model_name}"
 
 
     def _rebuild_preserving_history(self):
         """Baut den Chat neu auf und behält die History bei (z.B. nach Skill-Wechsel)."""
+        if self.provider != "gemini":
+            agent = self.oa_agents.get(self.provider)
+            if agent is not None:
+                agent._build_system_message()
+            return
         hist = self.get_history()
         self.reset_chat(history=hist)
 
@@ -1497,51 +1556,53 @@ class SonuClient:
         if user_query:
             active_instruction = prune_system_instruction(SYSTEM_INSTRUCTION, user_query)
 
-        # 1. 4-Level Gedaechtnis abrufen
-        try:
-            mem_context = self.memory_mgr.load_memory(os.getcwd())
-            if mem_context:
-                active_instruction += f"\n\n=== ERMITTELTER SYSTEMKONTEXT (4-EBENEN-GEDÄCHTNIS) ===\n{mem_context}"
-        except Exception:
-            pass
+        delegated_job = os.getenv("SONU_DELEGATED_JOB") == "1"
+        if not delegated_job:
+            # 1. 4-Level Gedaechtnis abrufen
+            try:
+                mem_context = self.memory_mgr.load_memory(os.getcwd())
+                if mem_context:
+                    active_instruction += f"\n\n=== ERMITTELTER SYSTEMKONTEXT (4-EBENEN-GEDÄCHTNIS) ===\n{mem_context}"
+            except Exception:
+                pass
 
-        # 2. Git-Kontext
-        try:
-            git_context = self._get_git_context()
-            if git_context:
-                active_instruction += f"\n\n=== GIT WORKSPACE ===\n{git_context}"
-        except Exception:
-            pass
+            # 2. Git-Kontext
+            try:
+                git_context = self._get_git_context()
+                if git_context:
+                    active_instruction += f"\n\n=== GIT WORKSPACE ===\n{git_context}"
+            except Exception:
+                pass
 
-        # 3. Todo-Liste
-        try:
-            todo_context = self.todo_mgr.format_for_prompt()
-            if todo_context:
-                active_instruction += f"\n\n{todo_context}"
-        except Exception:
-            pass
+            # 3. Todo-Liste
+            try:
+                todo_context = self.todo_mgr.format_for_prompt()
+                if todo_context:
+                    active_instruction += f"\n\n{todo_context}"
+            except Exception:
+                pass
 
-        # 4. Aktiven Skill ins System-Prompt injizieren
-        try:
-            skill_name = self.skills_mgr.active_skill
-            if skill_name:
-                skill_text = self.skills_mgr.activate_skill(skill_name)
-                if skill_text:
-                    active_instruction += f"\n\n---\n## AKTIVER EXPERTEN-SKILL: {skill_name}\n{skill_text}"
-        except Exception:
-            pass
+            # 4. Aktiven Skill ins System-Prompt injizieren
+            try:
+                skill_name = self.skills_mgr.active_skill
+                if skill_name:
+                    skill_text = self.skills_mgr.activate_skill(skill_name)
+                    if skill_text:
+                        active_instruction += f"\n\n---\n## AKTIVER EXPERTEN-SKILL: {skill_name}\n{skill_text}"
+            except Exception:
+                pass
 
-        # 5. Feature 4: inject pinned note if present
-        try:
-            import os as _pin_os
-            _pin_path = _pin_os.path.expanduser("~/.sonu/pin.txt")
-            if _pin_os.path.exists(_pin_path):
-                with open(_pin_path, encoding="utf-8") as _pf:
-                    _pin_content = _pf.read().strip()
-                if _pin_content:
-                    active_instruction += f"\n\n[GEPINNTE NOTIZ]: {_pin_content}"
-        except Exception:
-            pass
+            # 5. Feature 4: inject pinned note if present
+            try:
+                import os as _pin_os
+                _pin_path = _pin_os.path.expanduser("~/.sonu/pin.txt")
+                if _pin_os.path.exists(_pin_path):
+                    with open(_pin_path, encoding="utf-8") as _pf:
+                        _pin_content = _pf.read().strip()
+                    if _pin_content:
+                        active_instruction += f"\n\n[GEPINNTE NOTIZ]: {_pin_content}"
+            except Exception:
+                pass
 
         # Privacy: Namen aus dem System-Prompt scrubben (Pfade NICHT -> sonst falsche Shell-Cmds)
         try:
@@ -1550,17 +1611,19 @@ class SonuClient:
             pass
 
         # Plan-Mode Addon
-        try:
-            if self.plan_mode.active:
-                active_instruction += f"\n\n{self.plan_mode.get_system_addon()}"
-        except Exception:
-            pass
+        if not delegated_job:
+            try:
+                if self.plan_mode.active:
+                    active_instruction += f"\n\n{self.plan_mode.get_system_addon()}"
+            except Exception:
+                pass
 
         _use_tools = getattr(self, '_tools_enabled', True)
         _tool_objs = [_tools.get_tool_object()] if _use_tools else []
 
-        # Skill-Tool hinzufügen
-        _tool_objs.append(self._skill_tool())
+        # Delegated jobs use only the explicit tool allowlist.
+        if not delegated_job:
+            _tool_objs.append(self._skill_tool())
 
         # Opt-in: Gemini Context-Caching fuer den statischen System-Prompt (90% guenstigere
         # cached Input-Tokens). Default AUS; jede Stoerung faellt sauber auf inline zurueck.
@@ -1568,25 +1631,36 @@ class SonuClient:
             try:
                 _cc = self._get_cached_content(active_instruction, _tool_objs)
                 if _cc:
+                    _cc_config_args = {
+                        "cached_content": _cc,
+                        "temperature": getattr(self, '_temperature', 0.0),
+                    }
+                    if getattr(self, "response_schema", None) is not None:
+                        _cc_config_args["response_schema"] = self.response_schema
+                    if getattr(self, "response_mime_type", None) is not None:
+                        _cc_config_args["response_mime_type"] = self.response_mime_type
                     self._chat = self._client.chats.create(
                         model=self.model_name,
-                        config=types.GenerateContentConfig(
-                            cached_content=_cc,
-                            temperature=getattr(self, '_temperature', 0.0),
-                        ),
+                        config=types.GenerateContentConfig(**_cc_config_args),
                         history=history or [],
                     )
                     return
             except Exception:
                 pass  # -> inline-Fallback unten
 
+        _config_args = {
+            "system_instruction": active_instruction,
+            "tools": _tool_objs,
+            "temperature": getattr(self, '_temperature', 0.0),
+        }
+        if getattr(self, "response_schema", None) is not None:
+            _config_args["response_schema"] = self.response_schema
+        if getattr(self, "response_mime_type", None) is not None:
+            _config_args["response_mime_type"] = self.response_mime_type
+
         self._chat = self._client.chats.create(
             model=self.model_name,
-            config=types.GenerateContentConfig(
-                system_instruction=active_instruction,
-                tools=_tool_objs,
-                temperature=getattr(self, '_temperature', 0.0),
-            ),
+            config=types.GenerateContentConfig(**_config_args),
             history=history or [],
         )
 
@@ -1598,10 +1672,38 @@ class SonuClient:
         except Exception:
             return []
 
-    def set_model(self, model_name: str):
+    def set_model(self, model_name: str, manual: bool = False):
         """Wechselt das Modell und erstellt einen neuen Chat mit der alten History."""
+        if manual:
+            self.model_manually_set = True
+        target_provider = self.provider
+        for slot in self.UNIFIED_MODEL_POOL:
+            if slot["model"] == model_name:
+                target_provider = slot["provider"]
+                break
+
+        if target_provider != self.provider:
+            ok, message = self.set_provider(target_provider)
+            if not ok:
+                raise RuntimeError(message)
+
+        if target_provider != "gemini":
+            agent = self.oa_agents.get(target_provider)
+            if agent is None:
+                from openai_agent import OpenAICompatibleAgent
+                agent = OpenAICompatibleAgent(target_provider, model_name, self)
+                self.oa_agents[target_provider] = agent
+            self.provider = target_provider
+            self.model_name = model_name
+            self._model_pool = ModelKeyPool(self._pool, model_name)
+            agent.model = model_name
+            agent._build_system_message()
+            return
+
         old_history = self.get_history()
+        self.provider = "gemini"
         self.model_name = model_name
+        self._model_pool = ModelKeyPool(self._pool, model_name)
         self._client = None
         self._chat = None
         self._current_key_index = -1
@@ -1753,25 +1855,21 @@ class SonuClient:
             user_query = message if isinstance(message, str) else ""
             self.reset_chat(user_query=user_query)
         else:
-            # Trim history to last 40 messages to avoid ballooning context
+            # Trim/Compress history to save context and quota
             try:
                 hist = self._chat.get_history()
+                if len(hist) > 30:
+                    try:
+                        from context_compressor import compress_gemini_history
+                        new_hist = compress_gemini_history(hist, self.model_name, self._client)
+                        self.reset_chat(history=new_hist)
+                        hist = new_hist
+                    except Exception:
+                        pass
+
                 if len(hist) > 60:
-                    # Hysterese: erst bei >60 auf 40 trimmen -> Chat-Rebuild ~alle 20 Turns
-                    # statt jeden Turn (reset_chat baut den SDK-Chat komplett neu).
-                    # Erste Nachricht (urspruengliches Ziel) pinnen, damit sie nicht weggetrimmt wird.
+                    # Hysterese: fallback hard trim
                     self.reset_chat(history=hist[:1] + hist[-39:])
-                elif len(hist) > 20:
-                    # Compress tool results in old entries (keep last 10 intact)
-                    for _h in hist[:-10]:
-                        try:
-                            for _part in (_h.parts or []):
-                                if hasattr(_part, 'function_response') and _part.function_response:
-                                    _r = _part.function_response.response.get('result', '')
-                                    if len(_r) > 500:
-                                        _part.function_response.response['result'] = _r[:500] + '[…komprimiert]'
-                        except Exception:
-                            pass
             except Exception:
                 pass
 

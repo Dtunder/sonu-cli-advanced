@@ -61,7 +61,6 @@ test_scrubbing.py.disabled
 
 # Worktrees & interne Tools
 .worktrees/
-harness/
 bin/
 
 # Laufzeit-State (--resume)
