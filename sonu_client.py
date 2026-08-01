@@ -450,7 +450,14 @@ class SonuClient:
 
     @staticmethod
     def _slot_is_allowed(slot: dict) -> bool:
-        """Keep paid models out of automatic routing unless explicitly enabled."""
+        """Honor explicit provider disables and keep paid K3 opt-in."""
+        disabled = {
+            item.strip().lower()
+            for item in os.getenv("SONU_DISABLED_PROVIDERS", "").split(",")
+            if item.strip()
+        }
+        if str(slot.get("provider", "")).lower() in disabled:
+            return False
         return not slot.get("paid") or os.getenv("SONU_ALLOW_PAID_K3_FALLBACK", "0") == "1"
 
     def _find_next_available_unified_slot(self, start_from=0):

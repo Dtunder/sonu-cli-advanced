@@ -66,6 +66,12 @@ def main():
     except Exception as e:
         line(_WARN, f".env nicht geladen: {e}")
 
+    disabled_providers = {
+        item.strip().lower()
+        for item in os.getenv("SONU_DISABLED_PROVIDERS", "").split(",")
+        if item.strip()
+    }
+
     print("\n=== Provider-Keys (nur Vorhandensein) ===")
     try:
         from cooldown_store import load_keys_for_pool
@@ -73,12 +79,24 @@ def main():
         line(_OK if n_keys > 0 else _FAIL, f"Gemini-Key-Pool: {n_keys} Keys geladen")
     except Exception as e:
         line(_WARN, f"Gemini-Key-Pool nicht pruefbar: {e}")
-    for k in ("GROQ_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY", "HF_TOKEN"):
-        line(_OK if _present(k) else _WARN, f"{k}: {'gesetzt' if _present(k) else 'fehlt (Fallback eingeschraenkt)'}")
+    provider_keys = (
+        ("groq", "GROQ_API_KEY"),
+        ("openrouter", "OPENROUTER_API_KEY"),
+        ("xai", "XAI_API_KEY"),
+        ("huggingface", "HF_TOKEN"),
+    )
+    for provider_name, key_name in provider_keys:
+        if provider_name in disabled_providers:
+            line(_OK, f"{key_name}: Provider explizit deaktiviert")
+        else:
+            line(
+                _OK if _present(key_name) else _WARN,
+                f"{key_name}: {'gesetzt' if _present(key_name) else 'fehlt (Fallback eingeschraenkt)'}",
+            )
 
     if "--live" in sys.argv:
         print("\n=== Live Provider Readiness (keine Generation) ===")
-        from cooldown_store import load_keys_for_pool
+        from cooldown_store import CooldownStore, load_keys_for_pool
         from providers import PROVIDERS
 
         gemini_keys = load_keys_for_pool(os.path.dirname(os.path.abspath(__file__)))
@@ -91,6 +109,16 @@ def main():
             for key in gemini_keys
         ]
         gemini_ok = sum(status == 200 for status, _, _ in gemini_results)
+        cooldown_store = CooldownStore(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "keys_cooldown.json"),
+            gemini_keys,
+        )
+        quarantined_auth = sum(
+            status == 403
+            and (cooldown_store.key_entry(index) or {}).get("kind") == "auth"
+            for index, (status, _, _) in enumerate(gemini_results)
+        )
+        unexpected_failures = len(gemini_results) - gemini_ok - quarantined_auth
         status_counts = {}
         available_gemini_models = set()
         for status, _, model_ids in gemini_results:
@@ -102,8 +130,8 @@ def main():
                     if model_id
                 )
         line(
-            _OK if gemini_ok == len(gemini_keys) and gemini_keys else _WARN,
-            f"Gemini-Key-Pool live: {gemini_ok}/{len(gemini_keys)} authentifiziert; "
+            _OK if gemini_ok and unexpected_failures == 0 else _WARN,
+            f"Gemini-Key-Pool live: {gemini_ok} authentifiziert, {quarantined_auth} Auth-quarantänisiert; "
             f"HTTP-Status {dict(sorted(status_counts.items()))}",
         )
         required_gemini_models = {
@@ -126,6 +154,9 @@ def main():
             "huggingface": "https://router.huggingface.co/v1/models",
         }
         for provider_name, url in endpoints.items():
+            if provider_name in disabled_providers:
+                line(_OK, f"{provider_name}: explizit aus automatischem Routing genommen")
+                continue
             config = PROVIDERS[provider_name]
             key = os.getenv(config["env_var"], "")
             if not key:

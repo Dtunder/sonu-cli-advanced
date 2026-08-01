@@ -73,6 +73,12 @@ def test_paid_k3_slot_is_not_automatic_without_opt_in(monkeypatch):
     assert SonuClient._slot_is_allowed(slot) is True
 
 
+def test_disabled_provider_is_excluded_from_automatic_routing(monkeypatch):
+    monkeypatch.setenv("SONU_DISABLED_PROVIDERS", " xai, unused ")
+    assert SonuClient._slot_is_allowed({"provider": "xai", "model": "grok-3-mini"}) is False
+    assert SonuClient._slot_is_allowed({"provider": "groq", "model": "llama"}) is True
+
+
 def test_k3_reasoning_fields_are_preserved_verbatim():
     message = SimpleNamespace(reasoning_content="opaque-k3-reasoning", reasoning_details=None)
     assert openai_agent._preserved_reasoning_fields(message) == {
